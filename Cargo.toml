@@ -1,0 +1,27 @@
+[package]
+name = "winter-city"
+version = "0.1.0"
+edition = "2021"
+description = "Drive and walk through a snowy, procedurally generated city rendered in your terminal"
+license = "MIT"
+
+[features]
+default = ["gpu"]
+# The 3D accelerated window. Without it only the terminal version is built.
+gpu = ["dep:wgpu", "dep:winit", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+crossterm = "0.29"
+bytemuck = { version = "1", features = ["derive"], optional = true }
+pollster = { version = "0.4", optional = true }
+wgpu = { version = "30", optional = true }
+winit = { version = "0.30.13", optional = true }
+
+# The software renderer is far too slow without optimisation, so make plain
+# `cargo run` playable as well.
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
