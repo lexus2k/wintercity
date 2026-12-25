@@ -287,9 +287,9 @@ impl Game {
                     p.yaw = to.yaw();
                     let (near, far, pace) = match weapon {
                         // Officers come close enough to make an arrest.
-                        _ if p.officer => (0.0, 1.2, 3.0),
+                        _ if p.officer => (0.0, 1.2, 2.6),
                         Weapon::Snowball => (5.0, 14.0, 2.6),
-                        Weapon::Pistol => (7.0, 22.0, 2.6),
+                        Weapon::Pistol | Weapon::Rocket => (7.0, 22.0, 2.6),
                     };
                     let step = if dist > far {
                         to.norm() * (pace * dt)
@@ -309,7 +309,12 @@ impl Game {
                         let aim = world.above(tp, 1.1);
                         if line_clear(world, from, aim) {
                             p.cooldown = weapon.cooldown() * 3.5 + self.rng.rangef(0.0, 1.2);
-                            let spread = if weapon == Weapon::Pistol { 0.06 } else { 0.04 };
+                            let mut spread = if weapon == Weapon::Pistol { 0.06 } else { 0.04 };
+                            if p.officer {
+                                // Officers take their time and mostly miss.
+                                p.cooldown += 1.5;
+                                spread = 0.11;
+                            }
                             shots.push((i, weapon, from, aim, spread));
                         }
                     }

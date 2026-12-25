@@ -49,6 +49,7 @@ The game opens with its menu. Press `Esc` at any time to get back to it
 | Load game | the autosave or one of 5 slots |
 | Save game | save to one of 5 slots |
 | Rendering | display (terminal, 3D window), view (isometric, first person), minimap; in the terminal characters (ascii, shade, blocks, mono) and colours (true, 256); in the window quality (low, medium, high) and look (normal, ascii, ascii-small) |
+| Car damage | `off` (default): your car is unbreakable; `on`: crashes and bullets damage it until it is wrecked |
 | Controls | key overview |
 | Quit | leave the game |
 
@@ -118,7 +119,7 @@ uses the same characters without colour.
 | `←` `→` | steer | iso: walk sideways; first person: turn |
 | `Space` | handbrake (makes the car slide) | fire |
 | `F` | – | fire |
-| `1` `2` / `W` | – | snowballs / pistol, next weapon |
+| `1` `2` `3` / `W` | – | snowballs / pistol / rocket launcher, next weapon |
 | `E` / `Enter` | get out (only when slow) | get into the nearest car: yours, a parked one, or one in slow traffic |
 | `H` | horn: people ahead step aside | – |
 | `V` / `Tab` | isometric ↔ first-person view | |
@@ -150,6 +151,10 @@ recent Ghostty, …) holding several keys at once works too.
   the car, going down speeds it up, and on snow you had better brake early.
   Houses stand on stone foundations; rivers and ponds lie in their valleys. The
   minimap shades the slopes.
+- **Sea coast**: one or two sides of every new city lie at the sea, with
+  beaches, bays and breaking waves. Rivers flow into it.
+- **Water stops you**: drive in and the car splashes into the shallows, sinks a
+  little and comes to a halt. Reverse to get out. People stay on dry land.
 - **City and countryside**: the map is 640 m across. Tall buildings in the
   centre give way to suburbs with houses and gardens, then forests, farm fields
   and meadows with ponds. A river winds through, and roads cross it on bridges.
@@ -166,21 +171,27 @@ recent Ghostty, …) holding several keys at once works too.
   you leave stays where it is.
 - **Police**: knocking people down, shooting, crashing hard into others and
   stealing cars raises your wanted level (up to three stars). Patrol cars with
-  sirens come after you; officers get out, throw snowballs (one star) or shoot
-  (two and more), and arrest you if they catch you standing still. Stay out of
+  sirens come after you; an officer or two get out and throw snowballs; only at
+  three stars do they draw pistols. They arrest you if they catch you standing
+  still. Stay out of
   their sight for a while and they give up.
 - **Tracks and blizzards**: wheels and boots leave tracks in the snow that
   fill in again after a few minutes. Now and then a blizzard sweeps the winter
   district.
 - **Minimap**: north is up. White dots are cars, the red one is your car, the
   green one the Christmas tree; the police flash red and blue.
-- **Weapons**: you have snowballs and a pistol. Some pedestrians are armed:
+- **Weapons**: you have snowballs, a pistol and a rocket launcher. A rocket
+  knocks down everyone near the hit, wrecks cars and shatters windows. A few
+  rockets bring a whole building down (two for a house, up to six for a tower);
+  it is rebuilt once you are far away. Keep
+  your distance; the police take it personally. Some pedestrians are armed:
   they fight back when attacked, and now and then start snowball fights with
   each other. Unarmed people run away from trouble. If you get knocked out,
   you wake up a few seconds later.
 - **Destruction**: you can shoot out windows, knock over street lamps (their
   light goes out), smash snowmen and benches, and wreck cars. Your own car
-  takes damage in crashes. When it is wrecked, a new one is delivered nearby.
+  is unbreakable unless you switch on *Car damage* in the menu; then crashes
+  hurt it, and when it is wrecked, a new one is delivered nearby.
   Broken things far from the player are repaired after a while.
 - **Isometric cutaway**: buildings that hide the player are cut down to their
   ground floor. Anything else that hides the player shows them as an orange

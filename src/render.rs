@@ -875,7 +875,26 @@ fn field(p: V3, season: Season) -> (V3, u16) {
     }
 }
 
-/// Rivers and ponds; frozen over in winter.
+/// Beach: warm sand, wet and dark towards the water; snowy in winter.
+fn sand(p: V3, season: Season) -> (V3, u16) {
+    let n = noise2(p.x * 0.5, p.z * 0.5);
+    let fine = noise2(p.x * 2.3, p.z * 2.3);
+    if season == Season::Winter && n > 0.4 {
+        return snow(p);
+    }
+    let c = v3(0.80, 0.71, 0.52) * (0.86 + 0.14 * n + 0.08 * fine);
+    (c, tex(surf::SAND, var(p, 1.5)))
+}
+
+/// Waves breaking on the beach: white lines that run up the shore. `d` is the
+/// distance to the sand.
+fn surf_foam(p: V3, d: f32, time: f32) -> f32 {
+    let wob = noise2(p.x * 0.35, p.z * 0.35) * 2.2;
+    let phase = fract((d + wob) / 3.2 + time * 0.22);
+    smoothstep(0.78, 0.92, phase) * (1.0 - smoothstep(0.92, 1.0, phase)) * (1.0 - smoothstep(1.5, 3.8, d))
+}
+
+/// Sea, rivers and ponds; frozen over in winter.
 fn water(p: V3, season: Season, time: f32) -> (V3, u16) {
     if season == Season::Winter {
         let crack = (noise2(p.x * 0.9, p.z * 0.9) - 0.5).abs() < 0.02;
@@ -977,6 +996,7 @@ pub fn ground_albedo(world: &World, p: V3, time: f32) -> (V3, u16) {
         Tile::Forest => forest_floor(p, season),
         Tile::Field => field(p, season),
         Tile::Water => water(p, season, time),
+        Tile::Sand => sand(p, season),
         Tile::RoadH => road(p, sz as f32 * TILE + lz, p.x, season),
         Tile::RoadV => road(p, sx as f32 * TILE + lx, p.z, season),
         Tile::CrossH => {
@@ -1021,13 +1041,29 @@ pub fn ground_albedo(world: &World, p: V3, time: f32) -> (V3, u16) {
     };
     // Soft contact shadow along building walls.
     let mut ao: f32 = 1.0;
-    for (di, dj, dist) in [(-1, 0, lx), (1, 0, TILE - lx), (0, -1, lz), (0, 1, TILE - lz)] {
-        if world.tile(i + di, j + dj) == Tile::Building {
-            ao = ao.min(lerp(0.6, 1.0, smoothstep(0.0, 1.8, dist)));
+    let sea = world.tile(i, j) == Tile::Water && season != Season::Winter;
+    let mut beach = f32::INFINITY;
+    for dj in -1..=1 {
+        for di in -1..=1 {
+            // Distance from the point to that neighbour.
+            let away = |d: i32, l: f32| match d {
+                -1 => l,
+                1 => TILE - l,
+                _ => 0.0,
+            };
+            match world.tile(i + di, j + dj) {
+                Tile::Building if (di, dj) != (0, 0) => {
+                    let d = v2(away(di, lx), away(dj, lz)).len();
+                    ao = ao.min(lerp(0.6, 1.0, smoothstep(0.0, 1.8, d)));
+                }
+                Tile::Sand if sea => beach = beach.min(v2(away(di, lx), away(dj, lz)).len()),
+                _ => {}
+            }
         }
     }
+    let foam = if beach < 4.0 { surf_foam(p, beach, time) } else { 0.0 };
     let roadway = if world.tile(i, j).is_road() { surf::ROADWAY } else { 0 };
-    (base * ao, surface | roadway)
+    (base.lerp(v3(0.92, 0.95, 0.97), foam) * ao, surface | roadway)
 }
 
 /// Identifies the window at point `p` on the wall of building `id` (index + 1)
@@ -1037,6 +1073,9 @@ pub fn window_key(world: &World, p: V3, n: V3, id: u16) -> Option<u64> {
         .buildings
         .get((id as usize).wrapping_sub(1))
         .map_or(10.0, |b| b.height);
+    if world.razed.get((id as usize).wrapping_sub(1)) == Some(&true) {
+        return None;
+    }
     // Floors are counted from the building's own base, not from sea level.
     let y = p.y - world.base((id as usize).wrapping_sub(1));
     let u = if n.x.abs() > 0.5 { p.z } else { p.x };

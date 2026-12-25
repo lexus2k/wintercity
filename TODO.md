@@ -55,6 +55,8 @@ note) when they land, and add known issues as you find them.
 
 ## Done
 
+- [x] Sea coast with beaches; cars wade into shallow water instead of hitting a
+      wall; unbreakable car by default.
 - [x] Hills everywhere: driving physics on slopes, foundations, level water.
 - [x] 3D accelerated window (`src/gpu`, wgpu) for Linux and Windows next to the
       terminal, switchable in the menu, with three quality levels and an

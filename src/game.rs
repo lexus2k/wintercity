@@ -12,7 +12,7 @@ use crate::term::{dump_cells, Charset};
 use crate::tracks::Tracks;
 use crate::traffic::*;
 use crate::world::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -85,7 +85,11 @@ pub struct Game {
     pub chunks: Vec<Chunk>,
     pub lights: Vec<StaticLight>,
     pub broken_windows: HashSet<u64>,
+    /// Rocket hits taken by buildings that still stand.
+    pub cracks: HashMap<usize, u32>,
     pub car: PlayerCar,
+    /// Whether the player's car can be damaged (a setting; off by default).
+    pub car_damage: bool,
     pub me: Walker,
     pub in_car: bool,
     pub car_respawn: f32,
@@ -123,6 +127,10 @@ fn storm_at(seed: u64, t: f32) -> f32 {
     // The first two minutes of a new game are always calm.
     smoothstep(90.0, 150.0, t) * smoothstep(0.62, 0.78, noise2(t * 0.008 + 0.5, (seed % 997) as f32 + 0.5))
 }
+
+/// How far from the shore a car can get, metres: the nose is well in the water,
+/// but less than half the width of the narrowest river, so none can be crossed.
+const MAX_WADING: f32 = 1.9;
 
 struct TrackPoints {
     car: (V2, f32),
@@ -237,7 +245,9 @@ impl Game {
             chunks,
             lights,
             broken_windows: HashSet::new(),
+            cracks: HashMap::new(),
             car,
+            car_damage: false,
             me,
             in_car: true,
             car_respawn: 0.0,
@@ -491,7 +501,8 @@ impl Game {
             .iter()
             .map(|&o| self.car.pos + o)
             .find(|p| !self.walker_blocked(*p))
-            .unwrap_or(self.car.pos - r * 1.8);
+            // E.g. in the water: wade to the nearest dry spot.
+            .unwrap_or_else(|| self.walk_spot_near(self.car.pos));
         self.me.pos = pos;
         self.me.yaw = self.car.yaw;
         self.in_car = false;
@@ -516,7 +527,7 @@ impl Game {
             let fwd = V2::from_yaw(self.me.yaw);
             self.world.above(
                 self.me.pos + fwd * w.range() * 0.6,
-                if w == Weapon::Pistol { 1.4 } else { 1.0 },
+                if w == Weapon::Snowball { 1.0 } else { 1.4 },
             )
         });
         self.me.yaw = (aim - from).xz().yaw();
@@ -589,6 +600,10 @@ impl Game {
         if self.me.regen_delay <= 0.0 && self.me.ko <= 0.0 {
             self.me.hp = (self.me.hp + dt * 0.5).min(PLAYER_MAX_HP);
         }
+        if !self.car_damage && self.car.hp > 0.0 {
+            // Damage from before it was switched off is gone too.
+            self.car.hp = PLAYER_CAR_HP;
+        }
         if self.car.hp <= 0.0 {
             if self.rng.chance(dt * 8.0) {
                 let p = self.car.pos;
@@ -639,6 +654,7 @@ impl Game {
             (_, Tile::Water | Tile::Building) => 0,
             (Season::Winter, _) => 210,
             (_, Tile::Ground | Tile::Field | Tile::Forest) => 120,
+            (_, Tile::Sand) => 170,
             _ => 0,
         }
     }
@@ -807,6 +823,35 @@ impl Game {
         let desired = V2::from_yaw(new_yaw) * car.speed;
         let grip = if c.space { grip * 0.3 } else { grip };
         let vel = car.vel + (desired - car.vel) * (1.0 - (-grip * dt).exp());
+        let mut vel = vel;
+        let depth = self.wading(self.car.pos, self.car.yaw);
+        let ahead = self.wading(self.car.pos + vel * dt, new_yaw);
+        if ahead > 0.0 {
+            // Water brakes hard, the more the deeper it gets; coming out again
+            // is slow work too.
+            let deeper = ahead > depth;
+            let limit = if deeper {
+                15.0 * (1.0 - ahead / MAX_WADING).max(0.0)
+            } else {
+                4.0
+            };
+            let fast = vel.len();
+            if fast > limit {
+                if fast > 2.5 {
+                    self.splash(fast);
+                }
+                vel = vel * (limit / fast);
+                self.car.speed = clamp(self.car.speed, -limit, limit);
+            }
+            if deeper && ahead >= MAX_WADING {
+                (self.car.speed, self.car.vel) = (0.0, v2(0.0, 0.0));
+                if self.msg_t <= 0.0 {
+                    self.say("Too deep! Back out of the water.");
+                }
+                return;
+            }
+        }
+        let car = &mut self.car;
         let new_pos = car.pos + vel * dt;
         let (old_pos, old_yaw, speed) = (car.pos, car.yaw, car.speed);
         match self.car_hit(new_pos, new_yaw) {
@@ -814,6 +859,10 @@ impl Game {
                 self.car.pos = new_pos;
                 self.car.yaw = new_yaw;
                 self.car.vel = vel;
+            }
+            Some(CarHit::Wall) if ahead > 0.0 => {
+                // The foot of a bridge, or a wall at the shore: just stop.
+                (self.car.speed, self.car.vel) = (0.0, v2(0.0, 0.0));
             }
             Some(hit) => {
                 let impact = vel.len();
@@ -879,13 +928,37 @@ impl Game {
         }
     }
 
+    /// How far from the shore the deepest part of the car would be.
+    fn wading(&self, pos: V2, yaw: f32) -> f32 {
+        car_circles(pos, yaw)
+            .iter()
+            .map(|&c| self.world.water_depth(c))
+            .fold(0.0, f32::max)
+    }
+
+    /// Water (or broken ice) thrown up by the car.
+    fn splash(&mut self, speed: f32) {
+        for p in car_circles(self.car.pos, self.car.yaw) {
+            if self.world.water_depth(p) > 0.0 || speed > 6.0 {
+                let at = self.world.above(p, 0.3);
+                self.burst(
+                    at,
+                    v3(0.80, 0.90, 0.97),
+                    (speed * 1.2) as usize,
+                    2.0 + speed * 0.3,
+                    false,
+                );
+            }
+        }
+    }
+
     fn coast_parked_car(&mut self, dt: f32) {
         let car = &mut self.car;
         car.speed = 0.0;
         car.vel = car.vel * (-3.0 * dt).exp();
         let new_pos = car.pos + car.vel * dt;
         let yaw = car.yaw;
-        if self.car_hit(new_pos, yaw).is_none() {
+        if self.car_hit(new_pos, yaw).is_none() && self.wading(new_pos, yaw) < MAX_WADING {
             self.car.pos = new_pos;
         } else {
             self.car.vel = v2(0.0, 0.0);
@@ -918,7 +991,7 @@ impl Game {
             if let Some(pi) = self.world.prop_hit(c.x, c.z, CAR_RADIUS) {
                 return Some(CarHit::Prop(pi));
             }
-            if self.world.circle_blocked(c.x, c.z, CAR_RADIUS) {
+            if self.world.car_blocked(c.x, c.z, CAR_RADIUS) {
                 return Some(CarHit::Wall);
             }
         }
@@ -1306,7 +1379,8 @@ impl Game {
                 if q.y > self.world.skyline {
                     break;
                 }
-                if let Some(b) = self.world.building_at_point(q.x, q.y, q.z) {
+                let hit = self.world.building_at_point(q.x, q.y, q.z);
+                if let Some(b) = hit.filter(|&b| !self.world.razed[b]) {
                     ids.insert((b + 1) as u16);
                 }
             }
@@ -1375,6 +1449,12 @@ impl Game {
                 }
             }
         }
+        // Rockets light up what they fly past.
+        lights.extend(self.shots.iter().filter(|s| s.weapon == Weapon::Rocket).map(|s| Light {
+            pos: s.pos,
+            col: v3(1.0, 0.6, 0.25) * 1.6,
+            radius: 9.0,
+        }));
         lights.extend(self.flashes.iter().map(|f| f.light));
         lights
     }
@@ -1451,12 +1531,12 @@ impl Game {
             "·".repeat((PLAYER_MAX_HP as usize).saturating_sub(hp))
         );
         let who = if self.in_car {
-            let car_pct = (self.car.hp / PLAYER_CAR_HP * 100.0).max(0.0);
-            format!(
-                "DRIVING {:>3.0} km/h  car {:>3.0}%",
-                self.car.speed.abs() * 3.6,
-                car_pct
-            )
+            let mut who = format!("DRIVING {:>3.0} km/h", self.car.speed.abs() * 3.6);
+            if self.car_damage {
+                let pct = (self.car.hp / PLAYER_CAR_HP * 100.0).max(0.0);
+                who += &format!("  car {pct:>3.0}%");
+            }
+            who
         } else {
             let d = self.car.pos - self.me.pos;
             let compass = compass(d, self.view, self.iso_azimuth(), self.me.yaw);
@@ -1473,7 +1553,7 @@ impl Game {
         } else if self.in_car {
             "←→ steer ↑↓ gas/brake Space handbrake E exit H horn V view M map N night Esc menu Q quit".into()
         } else {
-            "arrows walk Space/F fire 1/2/W weapon E take car V view M map N night Esc menu Q quit".into()
+            "arrows walk Space/F fire 1/2/3/W weapon E take car V view M map N night Esc menu Q quit".into()
         };
         let p = self.player_pos();
         let season = self.world.season_at(p.x, p.z).name();
@@ -1558,6 +1638,51 @@ pub fn scenes(world: World, draw: &mut dyn FnMut(&mut Game, &str) -> std::io::Re
             g.update(1.0 / 30.0, Controls::default());
         }
         shot(&mut g, "iso_fire_night", 23.0, View::Iso)?;
+        g.action(Action::Weapon(2));
+        g.me.cooldown = 0.0;
+        g.action(Action::Fire);
+        for _ in 0..12 {
+            g.update(1.0 / 30.0, Controls::default());
+        }
+        shot(&mut g, "rocket_iso", 23.0, View::Iso)?;
+        for _ in 0..90 {
+            if g.flashes.iter().any(|f| f.light.radius > 15.0) {
+                break;
+            }
+            g.update(1.0 / 30.0, Controls::default());
+        }
+        g.update(1.0 / 30.0, Controls::default());
+        shot(&mut g, "rocket_blast", 23.0, View::Iso)?;
+        // Bring down the building closest to the player.
+        let me = g.me.pos;
+        let centre = |g: &Game, b: usize| building_anchor(&g.world.buildings[b]);
+        if let Some(b) = (0..g.world.buildings.len()).min_by(|&a, &b| {
+            let d = |k: usize| (centre(&g, k) - me).len();
+            d(a).total_cmp(&d(b))
+        }) {
+            let b0 = g.world.buildings[b].clone();
+            let mid = centre(&g, b);
+            let wall = v3(b0.x0 as f32 * TILE - 0.3, g.world.base(b) + 2.0, mid.z);
+            g.me.pos = g.walk_spot_near(mid + (me - mid).norm() * ((me - mid).len().min(26.0)));
+            g.focus = g.me.pos;
+            for _ in 0..g.building_strength(b) {
+                g.blast(wall, Owner::Player);
+            }
+            for _ in 0..8 {
+                g.update(1.0 / 30.0, Controls::default());
+            }
+            shot(&mut g, "collapse", 13.0, View::Iso)?;
+            for _ in 0..90 {
+                g.update(1.0 / 30.0, Controls::default());
+            }
+            g.me.yaw = (mid - g.me.pos).yaw();
+            shot(&mut g, "rubble_iso", 13.0, View::Iso)?;
+            shot(&mut g, "rubble_fp", 13.0, View::First)?;
+            g.me.pos = me;
+            g.focus = me;
+        }
+        g.police = Police::default();
+        g.me.hp = PLAYER_MAX_HP;
 
         // Close-up: a snowball fight, a knocked-over lamp and a wrecked car.
         let me = g.me.pos;
@@ -1641,6 +1766,46 @@ pub fn scenes(world: World, draw: &mut dyn FnMut(&mut Game, &str) -> std::io::Re
         g.storm = 1.0;
         shot(&mut g, "blizzard_fp", 13.0, View::First)?;
         g.storm = 0.0;
+    }
+    // The beach: from the air and looking out to sea.
+    let w = &g.world;
+    let beach = (0..w.h)
+        .flat_map(|j| (0..w.w).map(move |i| (i, j)))
+        .filter(|&(i, j)| w.tile(i, j) == Tile::Sand)
+        .filter_map(|(i, j)| {
+            let d = (0..4).find(|&d| (1..9).all(|k| w.tile(i + DIRS[d].0 * k, j + DIRS[d].1 * k) == Tile::Water))?;
+            Some((v2(i as f32 + 0.5, j as f32 + 0.5) * TILE, d))
+        })
+        .filter(|(p, _)| w.season_at(p.x, p.z) != Season::Winter)
+        .min_by(|a, b| {
+            (a.0 - w.size_m() * 0.5)
+                .len()
+                .total_cmp(&(b.0 - w.size_m() * 0.5).len())
+        });
+    if let Some((p, d)) = beach {
+        if g.in_car {
+            g.action(Action::EnterExit);
+        }
+        g.zoom = 26.0;
+        g.me.pos = p;
+        g.me.yaw = dir_yaw(d) + 0.5;
+        g.focus = p;
+        for _ in 0..20 {
+            g.update(1.0 / 30.0, Controls::default());
+        }
+        let f = V2::from_yaw(dir_yaw(d));
+        (g.car.pos, g.car.yaw, g.car.speed) = (p - f * 3.0 + f.right() * 7.0, dir_yaw(d), 0.0);
+        let up = Controls {
+            up: true,
+            ..Default::default()
+        };
+        for _ in 0..45 {
+            g.drive(1.0 / 30.0, up);
+        }
+        g.car.speed = 0.0;
+        shot(&mut g, "beach_iso", 12.0, View::Iso)?;
+        shot(&mut g, "beach_fp", 12.0, View::First)?;
+        shot(&mut g, "beach_sunset", 15.9, View::First)?;
     }
     // One look at each district, from the air and on the ground.
     g.zoom = 18.0;
@@ -1852,6 +2017,224 @@ mod tests {
         };
         let (climbing, descending) = (roll(0.0), roll(PI));
         assert!(climbing < 4.8 && descending > 5.0, "{climbing} up, {descending} down");
+    }
+
+    #[test]
+    fn the_car_is_unbreakable_unless_damage_is_switched_on() {
+        let mut g = game();
+        g.hit_player_car(1000.0);
+        assert_eq!(g.car.hp, PLAYER_CAR_HP);
+        // Old damage, e.g. from a saved game, is repaired.
+        g.car.hp = 2.0;
+        g.update(1.0 / 30.0, Controls::default());
+        assert_eq!(g.car.hp, PLAYER_CAR_HP);
+        assert!(!g.status().contains('%'));
+        g.car_damage = true;
+        assert!(g.status().contains("car 100%"));
+        g.hit_player_car(1000.0);
+        assert_eq!(g.car.hp, 0.0);
+    }
+
+    /// Is any part of a circle around `p` over water?
+    fn wet(w: &World, p: V2, r: f32) -> bool {
+        [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)]
+            .iter()
+            .any(|&(x, z)| w.tile(((p.x + x) / TILE).floor() as i32, ((p.z + z) / TILE).floor() as i32) == Tile::Water)
+    }
+
+    #[test]
+    fn nobody_gets_into_the_water() {
+        let mut g = game();
+        g.ai.clear();
+        g.parked.clear();
+        let up = Controls {
+            up: true,
+            ..Default::default()
+        };
+        // Every shore tile: drive and walk straight at the water.
+        let w = &g.world;
+        let shore: Vec<(V2, usize)> = (1..w.h - 1)
+            .flat_map(|j| (1..w.w - 1).map(move |i| (i, j)))
+            .filter(|&(i, j)| w.tile(i, j) != Tile::Water)
+            .flat_map(|(i, j)| (0..4).map(move |d| (i, j, d)))
+            .filter(|&(i, j, d)| w.tile(i + DIRS[d].0, j + DIRS[d].1) == Tile::Water)
+            .map(|(i, j, d)| (v2(i as f32 + 0.5, j as f32 + 0.5) * TILE, d))
+            .collect();
+        assert!(shore.len() > 100);
+        let mut bad = Vec::new();
+        for &(p, d) in shore.iter().step_by(3) {
+            let yaw = dir_yaw(d) + 0.3;
+            g.peds.clear();
+            g.in_car = true;
+            g.me.ko = 0.0;
+            let start = p - V2::from_yaw(yaw) * 2.0;
+            if g.car_hit(start, yaw).is_none() {
+                (g.car.pos, g.car.yaw, g.car.speed) = (start, yaw, 25.0);
+                g.car.vel = V2::from_yaw(yaw) * 25.0;
+                for _ in 0..60 {
+                    g.drive(1.0 / 30.0, up);
+                }
+                if g.wading(g.car.pos, g.car.yaw) > MAX_WADING {
+                    bad.push(("car too deep", p));
+                }
+                // Getting out must not end in the water either.
+                g.car.speed = 0.0;
+                g.exit_car(true);
+                if wet(&g.world, g.me.pos, 0.1) {
+                    bad.push(("getting out", p));
+                }
+            }
+            g.in_car = false;
+            g.view = View::First;
+            (g.me.pos, g.me.yaw) = (p, yaw);
+            for _ in 0..60 {
+                g.walk(1.0 / 30.0, up);
+            }
+            if wet(&g.world, g.me.pos, 0.1) {
+                bad.push(("walking", p));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} of {}: {:?}",
+            bad.len(),
+            shore.len() / 3,
+            &bad[..bad.len().min(8)]
+        );
+    }
+
+    #[test]
+    fn the_car_wades_in_softly_and_can_back_out() {
+        let mut g = game();
+        g.ai.clear();
+        g.peds.clear();
+        g.parked.clear();
+        // Open shores: 3 tiles of plain land facing 3 tiles of water.
+        let w = &g.world;
+        let land = |t: Tile| matches!(t, Tile::Ground | Tile::Sand | Tile::Field);
+        let shores: Vec<(V2, usize)> = (3..w.h - 3)
+            .flat_map(|j| (3..w.w - 3).map(move |i| (i, j)))
+            .flat_map(|(i, j)| (0..4).map(move |d| (i, j, d)))
+            .filter(|&(i, j, d)| {
+                let (dx, dz) = DIRS[d];
+                (0..3).all(|k| land(w.tile(i - dx * k, j - dz * k)))
+                    && (1..4).all(|k| w.tile(i + dx * k, j + dz * k) == Tile::Water)
+            })
+            .map(|(i, j, d)| (v2(i as f32 + 0.5, j as f32 + 0.5) * TILE, d))
+            .collect();
+        assert!(shores.len() > 40, "{}", shores.len());
+        let (mut tried, mut wet) = (0, 0);
+        for &(p, d) in shores.iter().step_by(7) {
+            let yaw = dir_yaw(d);
+            let start = p - V2::from_yaw(yaw) * 5.0;
+            if g.car_hit(start, yaw).is_some() || g.car_hit(p, yaw).is_some() {
+                continue; // a tree in the way
+            }
+            tried += 1;
+            (g.car.pos, g.car.yaw, g.car.speed) = (start, yaw, 15.0);
+            g.car.vel = V2::from_yaw(yaw) * 15.0;
+            let go = |up| Controls {
+                up,
+                down: !up,
+                ..Default::default()
+            };
+            for _ in 0..90 {
+                g.drive(1.0 / 30.0, go(true));
+                assert!(g.car.speed >= 0.0, "bounced off the water at {p:?}");
+            }
+            let depth = g.wading(g.car.pos, yaw);
+            wet += (depth > 1.0) as i32;
+            // It comes out again in reverse, within a few seconds.
+            let dry = (0..150).any(|_| {
+                g.drive(1.0 / 30.0, go(false));
+                g.wading(g.car.pos, g.car.yaw) == 0.0
+            });
+            assert!(dry, "stuck in the water at {p:?}");
+        }
+        assert!(
+            tried > 5 && wet * 10 >= tried * 9,
+            "{wet} of {tried} got into the shallows"
+        );
+    }
+
+    #[test]
+    fn rivers_cannot_be_crossed_in_the_water() {
+        let mut g = game();
+        g.ai.clear();
+        g.peds.clear();
+        g.parked.clear();
+        let w = &g.world;
+        // Straight across at least 2 tiles of water, from land to land.
+        let mut fords = Vec::new();
+        for j in 1..w.h - 1 {
+            for i in 1..w.w - 1 {
+                for (d, &(dx, dz)) in DIRS.iter().enumerate().take(2) {
+                    let at = |k: i32| w.tile(i + dx * k, j + dz * k);
+                    let width = (1..9).take_while(|&k| at(k) == Tile::Water).count() as i32;
+                    let land = |t: Tile| !t.is_road() && t != Tile::Water && t != Tile::Building;
+                    // Water on both sides too, or it is just the tip of a pond.
+                    let open = (1..=width).all(|k| {
+                        let (a, b) = (i + dx * k, j + dz * k);
+                        w.tile(a + dz, b + dx) == Tile::Water && w.tile(a - dz, b - dx) == Tile::Water
+                    });
+                    if open && (2..8).contains(&width) && land(at(0)) && land(at(-1)) && land(at(width + 1)) {
+                        fords.push((v2(i as f32 + 0.5, j as f32 + 0.5) * TILE, d, width));
+                    }
+                }
+            }
+        }
+        assert!(fords.len() > 15, "{}", fords.len());
+        let up = Controls {
+            up: true,
+            ..Default::default()
+        };
+        let mut crossed = Vec::new();
+        for &(p, d, width) in fords.iter().step_by(2) {
+            let f = V2::from_yaw(dir_yaw(d));
+            (g.car.pos, g.car.yaw, g.car.speed) = (p - f * 2.0, dir_yaw(d), 28.0);
+            g.car.vel = f * 28.0;
+            if g.car_hit(g.car.pos, g.car.yaw).is_some() {
+                continue;
+            }
+            for _ in 0..150 {
+                g.drive(1.0 / 30.0, up);
+            }
+            if (g.car.pos - p).dot(f) > (width as f32 + 0.5) * TILE {
+                crossed.push((p, d, width));
+            }
+        }
+        assert!(crossed.is_empty(), "crossed {} rivers: {crossed:?}", crossed.len());
+    }
+
+    #[test]
+    fn other_people_and_cars_keep_out_of_the_water() {
+        let mut g = game();
+        let pond = (0..g.world.h)
+            .flat_map(|j| (0..g.world.w).map(move |i| (i, j)))
+            .find(|&(i, j)| g.world.tile(i, j) == Tile::Water)
+            .unwrap();
+        let at = g.walk_spot_near(v2(pond.0 as f32, pond.1 as f32) * TILE);
+        g.exit_car(true);
+        g.me.pos = at;
+        g.repopulate();
+        for step in 0..3600 {
+            g.me.pos = at;
+            g.me.hp = PLAYER_MAX_HP;
+            g.me.ko = 0.0;
+            if step % 300 == 0 {
+                g.crime(1.0);
+                for p in g.peds.iter_mut() {
+                    p.flee(at, 6.0);
+                }
+            }
+            g.update(1.0 / 30.0, Controls::default());
+            for p in &g.peds {
+                assert!(!wet(&g.world, p.pos, 0.05), "in the water at {:?}: {:?}", p.pos, p.mode);
+            }
+            for c in &g.ai {
+                assert!(!wet(&g.world, c.pos(), 0.3), "car in the water at {:?}", c.pos());
+            }
+        }
     }
 
     #[test]

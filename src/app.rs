@@ -274,6 +274,7 @@ impl App {
 
     /// Advance the game unless the menu is open.
     pub fn update(&mut self, dt: f32) {
+        self.game.car_damage = self.settings.car_damage;
         if !self.menu_open {
             let c = Controls::read(&self.input, self.now());
             self.game.update(dt, c);

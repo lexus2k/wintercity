@@ -78,6 +78,7 @@ pub mod surf {
     pub const MARK: u16 = 16;
     /// Tyre tracks and footprints in snow.
     pub const TRACK: u16 = 17;
+    pub const SAND: u16 = 18;
     pub const CLASS: u16 = 31;
 
     /// Flags above the class and variant bits.
@@ -116,6 +117,7 @@ pub fn surface_glyph(class: u16, variant: u16) -> Option<char> {
         surf::FLOWERS => b"*o@*,*o'*@,*o*'*",
         surf::SKY => b"                ",
         surf::STAR => b"****************",
+        surf::SAND => b". :  .  : .   . ",
         surf::TRACK => b"::::;:::::;:::::",
         surf::MARK => b"================",
         surf::FLAKE => b"*********+*****+",

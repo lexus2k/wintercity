@@ -39,7 +39,7 @@ struct Globals {
 const TILE: f32 = 4.0;
 // Tile numbers: `Tile as u8`.
 const T_ROADH = 1u; const T_ROADV = 2u; const T_CROSS = 3u; const T_CROSSH = 4u; const T_CROSSV = 5u;
-const T_WALK = 6u; const T_BUILDING = 7u; const T_PLAZA = 8u; const T_FIELD = 9u; const T_FOREST = 10u; const T_WATER = 11u;
+const T_WALK = 6u; const T_BUILDING = 7u; const T_PLAZA = 8u; const T_FIELD = 9u; const T_FOREST = 10u; const T_WATER = 11u; const T_SAND = 12u;
 const WINTER = 0u; const SPRING = 1u; const SUMMER = 2u; const AUTUMN = 3u;
 // Materials: scene.rs and models.rs.
 const M_GROUND = 2u; const M_WALL = 3u; const M_ROOF = 4u; const M_EMIT = 5u; const M_LAMP = 6u; const M_XMAS = 7u;
@@ -84,8 +84,10 @@ fn stripes(x: f32, period: f32, duty: f32, w: f32) -> f32 {
 // ---------------------------------------------------------------- map
 
 fn tile_at(t: vec2<i32>) -> vec3<u32> { // kind, east half of the road, south half
-    if (any(t < vec2<i32>(0)) || t.x >= i32(g.map.x) || t.y >= i32(g.map.y)) { return vec3<u32>(0u, 1u, 1u); }
-    let v = textureLoad(tiles, t, 0).r;
+    let size = vec2<i32>(i32(g.map.x), i32(g.map.y));
+    let v = textureLoad(tiles, clamp(t, vec2<i32>(0), size - 1), 0).r;
+    // Around the map the sea and its beaches go on; the rest is open ground.
+    if ((any(t < vec2<i32>(0)) || any(t >= size)) && (v & 15u) != T_WATER && (v & 15u) != T_SAND) { return vec3<u32>(0u, 1u, 1u); }
     return vec3<u32>(v & 15u, (v >> 4u) & 1u, (v >> 5u) & 1u);
 }
 fn season_at(p: vec2<f32>) -> u32 {
@@ -126,10 +128,14 @@ fn snow_surface(p: vec2<f32>, fine: f32) -> Surface {
     s.gloss = 0.08;
     return s;
 }
+// The snow at this pixel, worked out once in `ground`. Everything that calls
+// it repeatedly is copied into the shader each time, and drivers then need
+// very long to compile it.
+var<private> snow_here: Surface;
 fn plain(c: vec3<f32>) -> Surface { return Surface(c, 0.0, vec2(0.0)); }
 
 fn grass(p: vec2<f32>, season: u32, fine: f32) -> Surface {
-    if (season == WINTER) { return snow_surface(p, fine); }
+    if (season == WINTER) { return snow_here; }
     let n = noise(p * 0.25);
     let m = noise(p * 1.3);
     let blade = mix(0.5, noise(p * vec2(14.0, 11.0)), fine);
@@ -158,7 +164,7 @@ fn field(p: vec2<f32>, season: u32, w: f32, fine: f32) -> Surface {
     let row = stripes(p.y, 0.9, 0.5, w);
     let n = noise(p * 0.3);
     if (season == WINTER) {
-        var s = snow_surface(p, fine);
+        var s = snow_here;
         let stub = step(0.72, cell(vec2(p.x * 4.0, floor(p.y / 0.9)))) * step(0.2, fract(p.x * 4.0)) * step(fract(p.x * 4.0), 0.6);
         s.alb = mix(s.alb, vec3(0.62, 0.56, 0.42), stub * row * fine);
         s.bump.y += (stripes(p.y + 0.2, 0.9, 0.5, w + 0.3) - 0.5) * 0.35 * fine;
@@ -194,13 +200,28 @@ fn water(p: vec2<f32>, season: u32, fine: f32) -> Surface {
     return s;
 }
 
+fn beach(p: vec2<f32>, season: u32, fine: f32) -> Surface {
+    let n = noise(p * 0.5);
+    let grain = mix(0.5, noise(p * 19.0), fine);
+    var s = plain(vec3(0.80, 0.70, 0.50) * (0.76 + 0.14 * n + 0.26 * grain));
+    s.gloss = 0.02;
+    // Ripples left by the wind.
+    s.bump = vec2(sin(p.x * 5.0 + noise(p * 0.8) * 9.0), sin(p.y * 3.0 + noise(p * 0.8) * 7.0)) * 0.05 * fine;
+    if (season == WINTER) {
+        let sn = snow_here;
+        let k = smoothstep(0.32, 0.55, n + (grain - 0.5) * 0.2);
+        s.alb = mix(s.alb, sn.alb, k);
+    }
+    return s;
+}
+
 // `a` = metres across the road (0..8), `b` = along it.
 fn road(p: vec2<f32>, a: f32, b: f32, season: u32, w: f32, fine: f32) -> Surface {
     let n = noise(p * 0.6);
     let grain = mix(0.5, noise(p * 17.0), fine);
     let dash = band(a - 4.0, 0.08, w) * stripes(b, 6.0, 0.5, w);
     if (season == WINTER) {
-        var s = snow_surface(p, fine);
+        var s = snow_here;
         let off = select(a - 6.0, a - 2.0, a < 4.0);
         let wob = (noise(vec2(b * 0.25, a)) - 0.5) * 0.35;
         let rut = band(abs(off + wob) - 0.8, 0.30, 0.22 + w);
@@ -235,7 +256,7 @@ fn paving(p: vec2<f32>, base: vec3<f32>, season: u32, fine: f32) -> Surface {
     var s = plain(base * (0.88 + 0.24 * grain));
     if (season == WINTER) {
         let n = noise(p * 0.8);
-        let sn = snow_surface(p, fine);
+        let sn = snow_here;
         let k = max(smoothstep(0.38, 0.62, n + (grain - 0.5) * 0.25), 0.25);
         s.alb = mix(s.alb, sn.alb, k);
         s.bump = sn.bump * k;
@@ -257,60 +278,97 @@ fn ground(p: vec2<f32>, w: f32) -> Surface {
     let season = season_at(p + vec2(noise(p * 0.3) - 0.5, noise(vec2(p.x * 0.3 + 31.0, p.y * 0.3)) - 0.5) * 7.0);
     let ah = f32(k.z) * TILE + l.y;
     let av = f32(k.y) * TILE + l.x;
+    if (season == WINTER) { snow_here = snow_surface(p, fine); }
     var s: Surface;
+    let on_road = k.x >= T_ROADH && k.x <= T_CROSSV;
+    let east = k.x == T_ROADH || k.x == T_CROSSH;
+    if (on_road) {
+        // Crossings: no centre line (3.5), intersections: no kerbs (2.0).
+        let a = select(select(av, ah, east), 2.0, k.x == T_CROSS);
+        s = road(p, a, select(3.5, select(p.y, p.x, east), k.x == T_ROADH || k.x == T_ROADV), season, w, fine);
+    } else if (k.x != T_WATER && k.x != T_FIELD && k.x != T_SAND && k.x != T_WALK && k.x != T_PLAZA) {
+        s = grass(p, season, fine);
+    }
     switch (k.x) {
-        case T_ROADH: { s = road(p, ah, p.x, season, w, fine); }
-        case T_ROADV: { s = road(p, av, p.y, season, w, fine); }
         case T_CROSSH, T_CROSSV: {
-            let h = k.x == T_CROSSH;
-            let a = select(av, ah, h);
-            let along = select(l.y, l.x, h);
-            s = road(p, a, 3.5, season, w, fine);
+            let a = select(av, ah, east);
+            let along = select(l.y, l.x, east);
             let z = stripes(a, 1.0, 0.5, w) * band(along - 2.0, 1.4, w) * band(a - 4.0, 3.5, w);
             s.alb = mix(s.alb, vec3(0.88, 0.89, 0.90), z * select(1.0, 0.8, season == WINTER));
         }
         case T_CROSS: {
-            s = road(p, 2.0, 3.5, season, w, fine);
             if (season == WINTER) { s.alb = mix(ASPHALT, SLUSH, 0.45 + 0.5 * noise(p * 0.5)) * (0.9 + 0.2 * noise(p * 4.0)); s.gloss = 0.15; }
         }
-        case T_WALK: {
-            let joint = max(1.0 - stripes(p.x + 0.03, 1.0, 0.94, w), 1.0 - stripes(p.y + 0.03, 1.0, 0.94, w));
-            s = paving(p, vec3(0.62, 0.63, 0.66) * (1.0 - 0.3 * joint) * (0.94 + 0.1 * cell(p)), season, fine);
-        }
-        case T_PLAZA: {
+        case T_WALK, T_PLAZA: {
+            let plaza = k.x == T_PLAZA;
+            let size = select(1.0, 2.0, plaza);
+            let duty = select(0.94, 0.97, plaza);
+            let joint = max(1.0 - stripes(p.x + 0.03, size, duty, w), 1.0 - stripes(p.y + 0.03, size, duty, w));
             let q = vec2<i32>(floor(p / 2.0));
-            let joint = max(1.0 - stripes(p.x + 0.03, 2.0, 0.97, w), 1.0 - stripes(p.y + 0.03, 2.0, 0.97, w));
-            s = paving(p, select(vec3(0.68, 0.66, 0.66), vec3(0.60, 0.55, 0.53), ((q.x + q.y) & 1) == 0) * (1.0 - 0.3 * joint), season, fine);
+            let slab = vec3(0.62, 0.63, 0.66) * (0.94 + 0.1 * cell(p));
+            let check = select(vec3(0.68, 0.66, 0.66), vec3(0.60, 0.55, 0.53), ((q.x + q.y) & 1) == 0);
+            s = paving(p, select(slab, check, plaza) * (1.0 - 0.3 * joint), season, fine);
         }
         case T_FIELD: { s = field(p, season, w, fine); }
         case T_FOREST: {
-            s = grass(p, season, fine);
             if (season == AUTUMN) { s.alb = leaf_colour(cell(p * 5.0)) * (0.5 + 0.35 * noise(p * 0.4)); }
             else if (season != WINTER) { s.alb = vec3(0.17, 0.26, 0.11) * (0.6 + 0.4 * noise(p * 0.4) + 0.4 * noise(p * 6.0)); }
         }
         case T_WATER: { s = water(p, season, fine); }
-        default: { s = grass(p, season, fine); }
+        case T_SAND: { s = beach(p, season, fine); }
+        default: {}
     }
     var sort = 1u; // snow
     if (k.x == T_WATER) { sort = select(5u, 6u, season == WINTER); }
     else if (k.x >= T_ROADH && k.x <= T_CROSSV) { sort = select(7u, 16u, dot(s.alb, vec3(1.0)) > 1.9 && season != WINTER); }
     else if (k.x == T_WALK || k.x == T_PLAZA) { sort = 10u; }
+    else if (k.x == T_SAND) { sort = 18u; }
     else if (season == AUTUMN && k.x != T_FIELD) { sort = 3u; }
     else if (season != WINTER) { sort = select(2u, 4u, k.x == T_FIELD); }
     set_kind(sort, p, 1.5);
     // Darker banks where land meets water, and contact shade along walls.
     var ao = 1.0;
-    let dist = vec4(l.x, TILE - l.x, l.y, TILE - l.y);
-    var around = array<vec2<i32>, 4>(vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1));
-    for (var i = 0; i < 4; i++) {
-        let n = tile_at(t + around[i]).x;
-        if (n == T_BUILDING) { ao = min(ao, mix(0.55, 1.0, smoothstep(0.0, 1.8, dist[i]))); }
-        if (k.x == T_WATER && n != T_WATER) {
-            let shore = 1.0 - smoothstep(0.1, 0.8, dist[i] + (noise(p * 1.5) - 0.5) * 0.8);
-            let bank = select(vec3(0.33, 0.29, 0.21), SNOW * 0.9, season == WINTER);
-            s.alb = mix(s.alb, bank, shore);
-            s.gloss *= 1.0 - shore;
+    // Distance to the nearest beach, other bank, water and building, looking
+    // at all eight neighbours so shores are round at the corners.
+    var to = vec4<f32>(9.0);
+    for (var i = 0; i < 9; i++) {
+        let o = vec2<i32>(i % 3 - 1, i / 3 - 1);
+        if (i == 4) { continue; }
+        let n = tile_at(t + o).x;
+        let d = length(select(select(vec2(0.0), l, o < vec2(0)), TILE - l, o > vec2(0)));
+        if (n == T_SAND) { to.x = min(to.x, d); }
+        else if (n == T_WATER) { to.z = min(to.z, d); }
+        else { to.y = min(to.y, d); }
+        if (n == T_BUILDING) { to.w = min(to.w, d); }
+    }
+    ao = mix(0.55, 1.0, smoothstep(0.0, 1.8, to.w));
+    let cold = season == WINTER;
+    if (k.x == T_WATER) {
+        let wob = noise(p * 0.35);
+        if (to.x < 4.0) {
+            if (!cold) {
+                // Shallow water, and waves that run up the beach.
+                let near = 1.0 - smoothstep(0.5, 3.9, to.x);
+                s.alb = mix(s.alb, vec3(0.16, 0.42, 0.44), near * 0.8);
+                let ph = fract((to.x + wob * 2.2) / 3.2 + g.up.w * 0.22);
+                let lace = smoothstep(0.25, 0.6, noise(p * 3.5 + g.up.w * 0.3));
+                let foam = smoothstep(0.60, 0.93, ph) * (1.0 - smoothstep(0.93, 1.0, ph)) * near * (0.45 + 0.55 * lace);
+                s.alb = mix(s.alb, vec3(0.93, 0.96, 0.98), foam);
+                s.gloss *= 1.0 - foam;
+            }
+            let wash = 1.0 - smoothstep(0.0, 0.35 + 0.25 * sin(g.up.w * 1.3 + wob * 9.0), to.x);
+            s.alb = mix(s.alb, select(vec3(0.52, 0.44, 0.31), SNOW * 0.9, cold), wash);
+            s.gloss = mix(s.gloss, 0.45, wash);
         }
+        let shore = 1.0 - smoothstep(0.1, 0.8, to.y + (wob - 0.5) * 0.8);
+        s.alb = mix(s.alb, select(vec3(0.33, 0.29, 0.21), SNOW * 0.9, cold), shore);
+        s.gloss *= 1.0 - shore;
+    }
+    if (k.x == T_SAND) {
+        // Wet sand at the water's edge.
+        let wetness = 1.0 - smoothstep(0.2, 2.4, to.z);
+        s.alb *= mix(1.0, 0.68, wetness);
+        s.gloss = max(s.gloss, 0.45 * wetness);
     }
     s.alb *= ao;
     // Tyre tracks and footprints.
@@ -448,8 +506,17 @@ fn is_broken(key: vec2<u32>) -> bool {
     return false;
 }
 
+// What a pixel is made of. Light and reflections are added in one place.
+struct Material {
+    alb: vec3<f32>,
+    gloss: f32,
+    glow: vec3<f32>,   // light of its own
+    mirror: f32,       // how much of the sky it reflects
+};
+fn matt(alb: vec3<f32>) -> Material { return Material(alb, 0.0, vec3(0.0), 0.0); }
+
 // Facade: brickwork with a grid of windows (same layout as render::window_key).
-fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, floor0: f32, height: f32, base: vec3<f32>, w: f32) -> vec3<f32> {
+fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, floor0: f32, height: f32, base: vec3<f32>, w: f32) -> Material {
     let y = p.y - floor0;  // above the ground floor
     let side_x = abs(n.x) > 0.5;
     let u = select(p.x, p.z, side_x);
@@ -457,7 +524,7 @@ fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, floor0: f32, height: 
         // Stone foundation on the downhill side.
         let b = vec2(u + floor(y * 2.0) * 0.5, y * 2.0);
         let gap = max(1.0 - stripes(b.x, 1.0, 0.94, w), 1.0 - stripes(b.y, 1.0, 0.90, w * 2.0));
-        return light(p, n, v, mix(base, vec3(0.42, 0.42, 0.44), 0.7) * (0.62 + 0.2 * cell(b)) * (1.0 - 0.35 * gap), 0.0);
+        return matt(mix(base, vec3(0.42, 0.42, 0.44), 0.7) * (0.62 + 0.2 * cell(b)) * (1.0 - 0.35 * gap));
     }
     let f = vec2(fract(u / 2.5), fract(y / 3.0));
     let near = clamp(1.2 - w * 12.0, 0.0, 1.0);
@@ -470,10 +537,10 @@ fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, floor0: f32, height: 
     let half = vec2(0.70, 0.675);
     let c = (f - vec2(0.5, 0.575)) * vec2(2.5, 3.0);
     let inside = min(half.x - abs(c.x), half.y - abs(c.y));
-    if (y >= height - 1.2 || inside < -0.14) { return light(p, n, v, alb, 0.0); }
+    if (y >= height - 1.2 || inside < -0.14) { return matt(alb); }
     let frame = vec3(0.80, 0.80, 0.78);
     let sill = c.y < -half.y + 0.02 && inside < 0.02;
-    if (inside < 0.0) { return light(p, n, v, mix(alb, frame, select(0.55, 0.95, sill)), 0.0); }
+    if (inside < 0.0) { return matt(mix(alb, frame, select(0.55, 0.95, sill))); }
     var side = 4u;
     if (n.x > 0.5) { side = 1u; } else if (n.x < -0.5) { side = 2u; } else if (n.z > 0.5) { side = 3u; }
     let key = vec2((side << 28u) | ((u32(floor(y / 3.0)) & 0xFFFu) << 16u) | (u32(i32(floor(u / 2.5))) & 0xFFFFu), id);
@@ -481,24 +548,21 @@ fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, floor0: f32, height: 
     if (g.counts.w > 1u && is_broken(key)) {
         // A dark hole with shards left in the frame.
         let shard = step(inside, 0.22 * cell(vec2(atan2(c.y, c.x) * 3.0, 1.0) + f32(id)));
-        return light(p, n, v, mix(vec3(0.02), vec3(0.35, 0.42, 0.48), shard * 0.6), shard * 0.5);
+        return Material(mix(vec3(0.02), vec3(0.35, 0.42, 0.48), shard * 0.6), shard * 0.5, vec3(0.0), 0.0);
     }
     let h = hash1(key.x ^ hash1(key.y));
     // Glass mirrors the sky and the houses across the street.
-    let r = reflect(-v, n);
-    let fres = 0.12 + 0.6 * pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    let street = g.ambient.rgb * vec3(0.30, 0.29, 0.30);
-    var glass = light(p, n, v, vec3(0.05, 0.06, 0.08), 0.6) + mix(street, sky(r, false), smoothstep(-0.05, 0.25, r.y)) * fres;
+    let mirror = 0.12 + 0.6 * pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    var glow = vec3(0.0);
     if (unit(h) < g.sky_hor.w) {
         var tint = vec3(1.0, 0.80, 0.48);
         if (h % 7u == 0u) { tint = vec3(0.65, 0.78, 1.0); } else if (h % 7u == 1u) { tint = vec3(1.0, 0.60, 0.35); }
         let on = smoothstep(0.1, 0.6, g.ambient.w) * (0.65 + 0.35 * unit(hash1(h)));
         // Curtains at the sides, brighter towards the lamp on the ceiling.
         let curtain = smoothstep(0.35, 0.6, abs(c.x)) * step(0.4, unit(hash1(h + 5u)));
-        glass += tint * on * (0.75 + 0.45 * (c.y + 0.6)) * (1.0 - 0.45 * curtain);
+        glow = tint * on * (0.75 + 0.45 * (c.y + 0.6)) * (1.0 - 0.45 * curtain);
     }
-    let bar_col = light(p, n, v, frame, 0.0);
-    return mix(glass, bar_col, bars);
+    return Material(mix(vec3(0.05, 0.06, 0.08), frame, bars), 0.6 * (1.0 - bars), glow * (1.0 - bars), mirror * (1.0 - bars));
 }
 
 // ---------------------------------------------------------------- entry points
@@ -581,47 +645,55 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     var n = normalize(i.nrm);
     let v = select(normalize(g.eye.xyz - p), -g.fwd.xyz, g.eye.w > 0.5);
     let night = g.ambient.w;
-    var c: vec3<f32>;
+    var m = matt(i.col);
+    let facing = 1.0 - max(dot(n, v), 0.0);
     switch (i.info & 255u) {
         case M_GROUND: {
             let s = ground(p.xz, w);
             n = normalize(n + vec3(-s.bump.x, 0.0, -s.bump.y));
-            c = light(p, n, v, s.alb, s.gloss);
+            m.alb = s.alb;
+            m.gloss = s.gloss;
             if (s.gloss > 0.25) {
-                var r = reflect(-v, n);
-                r.y = abs(r.y);
                 let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
-                c += sky(r, false) * (fres + 0.10 * s.gloss) * s.gloss;
+                m.mirror = (fres + 0.10 * s.gloss) * s.gloss;
             }
         }
-        case M_WALL: { c = wall(p, n, v, i.info >> 8u, i.aux, i.top, i.col, wy); }
+        case M_WALL: { m = wall(p, n, v, i.info >> 8u, i.aux, i.top, i.col, wy); }
         case M_ROOF: {
             let t = stripes(p.y + (p.x + p.z) * 0.02, 0.35, 0.85, wy);
-            c = light(p, n, v, i.col * (0.75 + 0.25 * t) * (0.92 + 0.16 * noise(p.xz * 1.5)), 0.05);
+            m.alb *= (0.75 + 0.25 * t) * (0.92 + 0.16 * noise(p.xz * 1.5));
+            m.gloss = 0.05;
         }
-        case M_EMIT: { c = i.col * 2.2; }
-        case M_LAMP: { c = select(light(p, n, v, vec3(0.7), 0.4), i.col * 3.2, (g.counts.w & 1u) == 1u); }
+        case M_EMIT: { m.glow = i.col * 2.2; m.alb = vec3(0.0); }
+        case M_LAMP: {
+            if ((g.counts.w & 1u) == 1u) { m.glow = i.col * 3.2; m.alb = vec3(0.0); }
+            else { m.alb = vec3(0.7); m.gloss = 0.4; }
+        }
         case M_XMAS: {
             let q = vec3<i32>(floor(p * 2.0));
             let tw = unit(hash3(q.x, q.y + q.z * 31, i32(g.up.w * 1.5)));
-            c = i.col * mix(0.8, 2.8, night) * select(1.0, 0.3, tw < 0.25) + light(p, n, v, i.col * 0.3, 0.5);
+            m.glow = i.col * mix(0.8, 2.8, night) * select(1.0, 0.3, tw < 0.25);
+            m.alb = i.col * 0.3;
+            m.gloss = 0.5;
         }
         case M_FOLIAGE: {
-            let m = noise(vec2(p.x + p.y * 0.7, p.z - p.y * 0.6) * 5.0);
+            let leaf = noise(vec2(p.x + p.y * 0.7, p.z - p.y * 0.6) * 5.0);
             set_kind(8u, vec2(p.x + p.y, p.z - p.y), 2.0);
-            c = light(p, n, v, i.col * mix(1.0, 0.72 + 0.56 * m, clamp(1.4 - wy * 9.0, 0.0, 1.0)), 0.0);
+            m.alb *= mix(1.0, 0.72 + 0.56 * leaf, clamp(1.4 - wy * 9.0, 0.0, 1.0));
             // Light shining through the leaves.
-            c += i.col * g.sun_col.rgb * max(dot(-n, g.sun_dir.xyz), 0.0) * 0.2;
+            m.glow = i.col * g.sun_col.rgb * max(dot(-n, g.sun_dir.xyz), 0.0) * 0.2;
         }
-        case M_SNOW: { set_kind(1u, p.xz, 1.5); c = light(p, n, v, i.col * (0.96 + 0.06 * noise(p.xz * 2.0)), 0.06); }
-        case M_GLASS, M_PAINT: {
-            let paint = (i.info & 255u) == M_PAINT;
-            var r = reflect(-v, n);
-            let fres = 0.05 + 0.6 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
-            let env = mix(g.ambient.rgb * 0.35, sky(r, false), smoothstep(-0.1, 0.2, r.y));
-            c = light(p, n, v, i.col, select(0.9, 0.55, paint)) + env * fres * select(1.0, 0.6, paint);
-        }
-        default: { c = light(p, n, v, i.col, 0.0); }
+        case M_SNOW: { set_kind(1u, p.xz, 1.5); m.alb *= 0.96 + 0.06 * noise(p.xz * 2.0); m.gloss = 0.06; }
+        case M_GLASS: { m.gloss = 0.9; m.mirror = 0.05 + 0.6 * pow(facing, 4.0); }
+        case M_PAINT: { m.gloss = 0.55; m.mirror = 0.03 + 0.36 * pow(facing, 4.0); }
+        default: {}
+    }
+    var c = light(p, n, v, m.alb, m.gloss) + m.glow;
+    if (m.mirror > 0.0) {
+        // The sky above the horizon, dark street or water below it.
+        var r = reflect(-v, n);
+        if ((i.info & 255u) == M_GROUND) { r.y = abs(r.y); }
+        c += mix(g.ambient.rgb * 0.32, sky(r, false), smoothstep(-0.08, 0.2, r.y)) * m.mirror;
     }
     if ((i.info & 0x40000000u) != 0u) { kind = f32(select(ENTITY, PLAYER, (i.info & 0x80000000u) != 0u) * 16u); }
     return finish(c, p);

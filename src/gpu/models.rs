@@ -548,6 +548,14 @@ fn person(b: &mut Builder, look: &PersonLook, pose: &Pose) {
         b.ball(hand, v3(0.055, 0.055, 0.055), 5, 7, 0.0, look.hat * 0.8);
         if aiming {
             match pose.held {
+                Held::Rocket => {
+                    // A tube on the shoulder with a red warhead in front.
+                    let (back, front) = (shoulder + v3(-0.45, 0.14, 0.04), shoulder + v3(0.75, 0.14, 0.04));
+                    let green = v3(0.22, 0.30, 0.16);
+                    b.tube(back, front, 0.075, 0.075, 10, green);
+                    b.tube(back, back + v3(-0.12, 0.0, 0.0), 0.075, 0.11, 10, green * 0.7);
+                    b.tube(front, front + v3(0.2, 0.0, 0.0), 0.085, 0.01, 10, v3(0.7, 0.12, 0.08));
+                }
                 Held::Snowball => {
                     b.mat = M_SNOW;
                     b.ball(hand + v3(0.07, 0.04, 0.0), v3(0.06, 0.06, 0.06), 5, 7, 0.0, SNOW);
@@ -719,7 +727,7 @@ pub fn mesh(m: Mesh) -> Vec<Vertex> {
                 phase: step.map_or(0.0, |k| k as f32 / STEPS * TAU),
                 moving: step.is_some(),
                 down,
-                held: [Held::Nothing, Held::Snowball, Held::Pistol][held as usize],
+                held: [Held::Nothing, Held::Snowball, Held::Pistol, Held::Rocket][held as usize],
             };
             person(&mut b, &look, &pose);
         }
@@ -1134,6 +1142,35 @@ fn building(b: &mut Builder, world: &World, bi: usize) {
     let c = building_anchor(bl);
     let season = world.season_at(c.x, c.z);
     let mut tris = Vec::new();
+    if world.razed[bi] {
+        rubble_mesh(&mut tris, world, bi);
+        b.add_tris(&tris);
+        b.id = 0;
+        b.at = Place::new(c, 0.0);
+        b.at.o.y = world.base(bi);
+        // Lumps of masonry between the slabs, with snow on some.
+        let (hx, hz) = (
+            (bl.x1 - bl.x0) as f32 * TILE * 0.45,
+            (bl.z1 - bl.z0) as f32 * TILE * 0.45,
+        );
+        for k in 0..(hx * hz / 3.0) as u32 {
+            let r = |q: u32| hashf(hash3(bi as i32 + 7, k as i32, q as i32));
+            let p = v3((r(1) * 2.0 - 1.0) * hx, 0.3 + 0.7 * r(2), (r(3) * 2.0 - 1.0) * hz);
+            let s = 0.3 + 0.5 * r(4);
+            b.mat = if season == Season::Winter && r(5) < 0.3 {
+                M_SNOW
+            } else {
+                M_PLAIN
+            };
+            let col = if b.mat == M_SNOW {
+                SNOW
+            } else {
+                bl.color * (0.45 + 0.4 * r(6))
+            };
+            b.ball(p, v3(s, s * 0.7, s), 4, 6, 0.5, col);
+        }
+        return;
+    }
     building_mesh(&mut tris, world, bi, bl, season);
     b.aux = world.base(bi);
     b.top = Some(bl.height.round() as u8);

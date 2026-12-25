@@ -113,6 +113,16 @@ impl AiCar {
 
 /// Pick a random lane tile: (x, z, direction).
 pub fn random_lane(world: &World, rng: &mut Rng) -> (i32, i32, usize) {
+    loop {
+        // Not every place on the grid is a road: some of it is sea.
+        let (x, z, d) = grid_lane(world, rng);
+        if world.lane_ok(x, z, d) {
+            return (x, z, d);
+        }
+    }
+}
+
+fn grid_lane(world: &World, rng: &mut Rng) -> (i32, i32, usize) {
     if rng.chance(0.5) {
         let z0 = rng.pick(&world.hroads);
         let x = rng.range(0, world.w);

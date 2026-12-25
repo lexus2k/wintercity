@@ -130,6 +130,11 @@ pub fn to_text(g: &Game, saved: u64) -> String {
     let _ = writeln!(s, "weather {:.1}", g.weather_t);
     let _ = writeln!(s, "wanted {:.3}", g.police.wanted);
     let _ = writeln!(s, "police_car {}", c.police as u8);
+    let razed: Vec<String> = (0..g.world.razed.len())
+        .filter(|&i| g.world.razed[i])
+        .map(|i| i.to_string())
+        .collect();
+    let _ = writeln!(s, "razed {}", razed.join(" "));
     for p in &g.parked {
         let _ = writeln!(
             s,
@@ -204,12 +209,14 @@ pub fn from_text(text: &str) -> Result<Game, String> {
     let broken_props = fields(lines.next(), "broken_props")?;
     let broken_windows = fields(lines.next(), "broken_windows")?;
     let mut parked: Option<Vec<Parked>> = None;
+    let mut razed: Vec<usize> = Vec::new();
     let (mut weather, mut wanted, mut police_car) = (0.0, 0.0, false);
     for line in lines {
         let v: Vec<&str> = line.split_whitespace().collect();
         match v.first() {
             Some(&"weather") => weather = nums(&v[1..], 1, "weather")?[0],
             Some(&"wanted") => wanted = nums(&v[1..], 1, "wanted")?[0],
+            Some(&"razed") => razed = v[1..].iter().filter_map(|i| i.parse().ok()).collect(),
             Some(&"police_car") => {
                 police_car = v.get(1) == Some(&"1");
                 // Written by a version that knows parked cars, even if none is left.
@@ -265,6 +272,11 @@ pub fn from_text(text: &str) -> Result<Game, String> {
             yaw: w[3 * k + 2],
         })
         .collect();
+    for b in razed {
+        if b < g.world.buildings.len() {
+            g.world.set_razed(b, true);
+        }
+    }
     for p in broken_props {
         let i: usize = p.parse().map_err(|e| format!("broken_props: {e}"))?;
         if i < g.world.props.len() {
@@ -369,6 +381,8 @@ pub struct Settings {
     pub view: View,
     pub colors: ColorMode,
     pub minimap: bool,
+    /// The player's own car can be damaged and wrecked.
+    pub car_damage: bool,
 }
 
 impl Default for Settings {
@@ -386,6 +400,7 @@ impl Default for Settings {
             view: View::Iso,
             colors: ColorMode::TrueColor,
             minimap: true,
+            car_damage: false,
         }
     }
 }
@@ -418,11 +433,12 @@ impl Settings {
             "terminal"
         };
         format!(
-            "display {display}\nquality {}\nlook {}\nchars {}\nview {view}\ncolors {colors}\nminimap {}\n",
+            "display {display}\nquality {}\nlook {}\nchars {}\nview {view}\ncolors {colors}\nminimap {}\ncar_damage {}\n",
             self.quality.name(),
             self.look.name(),
             self.charset.name(),
-            if self.minimap { "on" } else { "off" }
+            if self.minimap { "on" } else { "off" },
+            if self.car_damage { "on" } else { "off" }
         )
     }
 
@@ -437,6 +453,7 @@ impl Settings {
                 (Some("quality"), Some(v)) => s.quality = Quality::parse(v).unwrap_or(s.quality),
                 (Some("look"), Some(v)) => s.look = Look::parse(v).unwrap_or(s.look),
                 (Some("minimap"), Some(v)) => s.minimap = v == "on",
+                (Some("car_damage"), Some(v)) => s.car_damage = v == "on",
                 (Some("chars"), Some(v)) => s.charset = Charset::parse(v).unwrap_or(s.charset),
                 (Some("view"), Some("iso")) => s.view = View::Iso,
                 (Some("view"), Some("first")) => s.view = View::First,
@@ -557,6 +574,7 @@ mod tests {
             view: View::First,
             colors: ColorMode::Ansi256,
             minimap: false,
+            car_damage: true,
         };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         assert_eq!(Settings::from_text("garbage\nchars nope"), Settings::default());

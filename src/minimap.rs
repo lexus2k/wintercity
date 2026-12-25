@@ -21,7 +21,7 @@ const PLAYER: Dot = Dot {
 
 fn tile_dot(w: &World, p: V2) -> Dot {
     let (i, j) = ((p.x / TILE).floor() as i32, (p.z / TILE).floor() as i32);
-    if !w.in_bounds(i, j) {
+    if !w.in_bounds(i, j) && w.tile(i, j) == Tile::Ground {
         return Dot {
             col: [30, 44, 40],
             ch: ' ',
@@ -36,9 +36,11 @@ fn tile_dot(w: &World, p: V2) -> Dot {
     };
     let (col, ch) = match w.tile(i, j) {
         t if t.is_road() => ([58, 62, 74], ' '),
+        Tile::Building if w.building_at(i, j).is_some_and(|b| w.razed[b]) => ([84, 80, 78], ';'),
         Tile::Building => ([122, 96, 88], '#'),
         Tile::Water if season == Season::Winter => ([128, 176, 214], '~'),
         Tile::Water => ([44, 92, 150], '~'),
+        Tile::Sand => ([206, 186, 136], ':'),
         Tile::Sidewalk | Tile::Plaza => ([128, 132, 144], '.'),
         Tile::Forest => (open.map(|c| (c as u32 * 7 / 10) as u8), '%'),
         Tile::Field => ([open[0], open[1], open[2] / 2 + 30], ':'),

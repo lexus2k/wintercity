@@ -9,10 +9,14 @@ use std::path::Path;
 /// Size of one map tile in metres. A road is two tiles (two lanes) wide.
 pub const TILE: f32 = 4.0;
 pub const DEFAULT_SIZE: i32 = 160;
+/// Height of the heap a collapsed building leaves.
+pub const RUBBLE: f32 = 1.7;
 /// Decoration (forest) is placed up to this far outside the map.
 pub const MARGIN: f32 = 60.0;
 
-const FILE_MAGIC: &str = "WINTERCITY 2";
+const FILE_MAGIC: &str = "WINTERCITY 3";
+/// Maps from before the sea coast: the same format without sand.
+const FILE_MAGIC_V2: &str = "WINTERCITY 2";
 /// Maps from before seasons existed: loaded as an all-winter city.
 const FILE_MAGIC_V1: &str = "WINTERCITY 1";
 /// The season grid reaches this many tiles beyond the map (the forest margin).
@@ -80,8 +84,10 @@ pub enum Tile {
     Field,
     /// Forest floor (the trees are props).
     Forest,
-    /// River or pond; frozen in winter. Blocks cars and people.
+    /// Sea, river or pond; frozen in winter. Blocks cars and people.
     Water,
+    /// Beach.
+    Sand,
 }
 
 impl Tile {
@@ -99,6 +105,7 @@ impl Tile {
             Tile::Field => ',',
             Tile::Forest => 'f',
             Tile::Water => '~',
+            Tile::Sand => 's',
         }
     }
     fn from_ch(c: char) -> Option<Tile> {
@@ -115,6 +122,7 @@ impl Tile {
             ',' => Tile::Field,
             'f' => Tile::Forest,
             '~' => Tile::Water,
+            's' => Tile::Sand,
             _ => return None,
         })
     }
@@ -127,7 +135,14 @@ impl Tile {
     pub fn ped_ok(self) -> bool {
         matches!(
             self,
-            Tile::Ground | Tile::Sidewalk | Tile::Plaza | Tile::CrossH | Tile::CrossV | Tile::Field | Tile::Forest
+            Tile::Ground
+                | Tile::Sidewalk
+                | Tile::Plaza
+                | Tile::CrossH
+                | Tile::CrossV
+                | Tile::Field
+                | Tile::Forest
+                | Tile::Sand
         )
     }
 }
@@ -305,9 +320,64 @@ pub struct World {
     seasons: Vec<Season>,
     prop_grid: Vec<Vec<u32>>,
     ped_block: Vec<bool>,
+    /// Buildings that were shot to rubble (not saved with the map).
+    pub razed: Vec<bool>,
     /// Runtime damage state of each prop (not saved with the map).
     pub prop_broken: Vec<bool>,
     pub prop_hp: Vec<f32>,
+}
+
+/// Shape of the sea coast, from the seed alone.
+struct Coast {
+    /// Side of the map the sea is on: like `DIRS`.
+    side: usize,
+    /// Neighbouring side that has a few bays as well.
+    second: usize,
+    size: i32,
+    shift: f32,
+}
+
+impl Coast {
+    fn new(seed: u64, size: i32) -> Coast {
+        let mut rng = Rng::new(seed ^ 0x5EA);
+        let side = rng.range(0, 4) as usize;
+        Coast {
+            side,
+            second: (side + if rng.chance(0.5) { 1 } else { 3 }) % 4,
+            size,
+            shift: rng.rangef(0.0, 500.0),
+        }
+    }
+
+    /// Tiles from a side of the map, and the position along it.
+    fn frame(&self, side: usize, i: i32, j: i32) -> (f32, f32) {
+        let (i, j, n) = (i as f32, j as f32, (self.size - 1) as f32);
+        match side {
+            0 => (n - i, j),
+            1 => (n - j, i),
+            2 => (i, j),
+            _ => (j, i),
+        }
+    }
+
+    /// How far inside the sea a tile is, in tiles (negative on land).
+    fn reach(&self, i: i32, j: i32) -> f32 {
+        // Bays and headlands, in proportion to the map.
+        let k = self.size as f32 / 160.0;
+        let bays = |along: f32, s: f32| {
+            noise2(along / 26.0 + self.shift, s) * 0.75 + noise2(along / 8.0, s + self.shift) * 0.25
+        };
+        let (out, along) = self.frame(self.side, i, j);
+        let main = (7.0 + 20.0 * bays(along, 1.5)) * k - out;
+        let (out, along) = self.frame(self.second, i, j);
+        let bay = (bays(along, 9.5) - 0.5) * 55.0 * k - out;
+        main.max(bay)
+    }
+
+    /// Close enough to the coast for roads to be affected at all.
+    fn near(&self, i: i32, j: i32) -> bool {
+        self.frame(self.side, i, j).0.min(self.frame(self.second, i, j).0) < self.size as f32 * 0.36
+    }
 }
 
 impl World {
@@ -337,6 +407,7 @@ impl World {
             seasons: Vec::new(),
             prop_grid: Vec::new(),
             ped_block: Vec::new(),
+            razed: Vec::new(),
             prop_broken: Vec::new(),
             prop_hp: Vec::new(),
         }
@@ -350,12 +421,15 @@ impl World {
         (j * self.w + i) as usize
     }
 
-    /// Tile at tile coordinates; outside the map everything is open ground.
+    /// Tile at tile coordinates. Outside the map, water and beaches at the
+    /// edge go on; everything else is open ground.
     pub fn tile(&self, i: i32, j: i32) -> Tile {
         if self.in_bounds(i, j) {
-            self.tiles[self.idx(i, j)]
-        } else {
-            Tile::Ground
+            return self.tiles[self.idx(i, j)];
+        }
+        match self.tiles[self.idx(i.clamp(0, self.w - 1), j.clamp(0, self.h - 1))] {
+            t @ (Tile::Water | Tile::Sand) => t,
+            _ => Tile::Ground,
         }
     }
 
@@ -475,8 +549,43 @@ impl World {
         self.circle_hits_tile(x, z, r, |t| t == Tile::Building || t == Tile::Water) || self.prop_hit(x, z, r).is_some()
     }
 
-    /// How deep a circle at (x, z) reaches into anything solid: buildings,
-    /// water, props and the map edge. 0 when it is free.
+    /// How far from the shore a point in the water is, metres (up to 8);
+    /// 0 on land.
+    pub fn water_depth(&self, p: V2) -> f32 {
+        let (i, j) = ((p.x / TILE).floor() as i32, (p.z / TILE).floor() as i32);
+        if self.tile(i, j) != Tile::Water {
+            return 0.0;
+        }
+        let mut d = 8.0f32;
+        for b in j - 2..=j + 2 {
+            for a in i - 2..=i + 2 {
+                if self.tile(a, b) != Tile::Water {
+                    let cx = clamp(p.x, a as f32 * TILE, (a + 1) as f32 * TILE);
+                    let cz = clamp(p.z, b as f32 * TILE, (b + 1) as f32 * TILE);
+                    d = d.min((p - v2(cx, cz)).len());
+                }
+            }
+        }
+        d
+    }
+
+    /// Like `circle_blocked`, for cars: they can roll into shallow water, but
+    /// not through the railing where a road runs along it.
+    pub fn car_blocked(&self, x: f32, z: f32, r: f32) -> bool {
+        let size = self.size_m();
+        if x - r < 0.0 || z - r < 0.0 || x + r > size.x || z + r > size.z {
+            return true;
+        }
+        let on_road = self
+            .tile((x / TILE).floor() as i32, (z / TILE).floor() as i32)
+            .is_road();
+        self.circle_hits_tile(x, z, r, |t| t == Tile::Building || (on_road && t == Tile::Water))
+            || self.water_depth(v2(x, z)) > 0.0 && self.circle_hits_tile(x, z, r, Tile::is_road)
+            || self.prop_hit(x, z, r).is_some()
+    }
+
+    /// How deep a circle at (x, z) reaches into anything a car cannot enter:
+    /// buildings, props and the map edge. 0 when it is free.
     pub fn circle_penetration(&self, x: f32, z: f32, r: f32) -> f32 {
         let size = self.size_m();
         let mut pen = (r - x).max(r - z).max(x + r - size.x).max(z + r - size.z).max(0.0);
@@ -484,7 +593,7 @@ impl World {
         let (j0, j1) = (((z - r) / TILE).floor() as i32, ((z + r) / TILE).floor() as i32);
         for j in j0..=j1 {
             for i in i0..=i1 {
-                if !matches!(self.tile(i, j), Tile::Building | Tile::Water) {
+                if self.tile(i, j) != Tile::Building {
                     continue;
                 }
                 let cx = clamp(x, i as f32 * TILE, (i + 1) as f32 * TILE);
@@ -563,7 +672,33 @@ impl World {
     /// Building containing the point (x, y, z), if any.
     pub fn building_at_point(&self, x: f32, y: f32, z: f32) -> Option<usize> {
         let b = self.building_at((x / TILE).floor() as i32, (z / TILE).floor() as i32)?;
-        (y < self.base(b) + self.buildings[b].height).then_some(b)
+        (y < self.roof(b)).then_some(b)
+    }
+
+    /// Height of the top of a building, or of what is left of it.
+    pub fn roof(&self, b: usize) -> f32 {
+        self.base(b)
+            + if self.razed[b] {
+                RUBBLE
+            } else {
+                self.buildings[b].height
+            }
+    }
+
+    /// Turn a building into rubble, or put it up again.
+    pub fn set_razed(&mut self, b: usize, razed: bool) {
+        self.razed[b] = razed;
+        let top = self.roof(b);
+        let (x0, z0, x1, z1) = {
+            let b = &self.buildings[b];
+            (b.x0, b.z0, b.x1, b.z1)
+        };
+        for j in z0..z1 {
+            for i in x0..x1 {
+                let k = self.idx(i, j);
+                self.terrain.tops[k] = top;
+            }
+        }
     }
 
     /// Apply damage to a prop. Returns true when this destroyed it.
@@ -602,6 +737,7 @@ impl World {
                 }
             }
         }
+        self.razed = vec![false; self.buildings.len()];
         self.raise_hills();
         let roofs = (0..self.buildings.len()).map(|k| self.base(k) + self.buildings[k].height);
         self.skyline = roofs.fold(0.0, f32::max);
@@ -815,6 +951,8 @@ impl World {
             }
             w.fill_block(&mut rng, *b, zone);
         }
+        let coast = Coast::new(seed, size);
+        w.carve_sea(&coast);
         // Zebra crossings next to intersections that have a town block nearby.
         for &x0 in &w.vroads.clone() {
             for &z0 in &w.hroads.clone() {
@@ -836,7 +974,7 @@ impl World {
                 }
             }
         }
-        w.carve_river(&mut rng);
+        w.carve_river(&mut rng, &coast);
         w.place_lamps();
         w.place_forest(&mut rng);
         w.finalize();
@@ -1148,8 +1286,9 @@ impl World {
 
     /// A winding river across the map, away from the centre. Roads cross it on
     /// bridges (their tiles stay road); buildings and props in its way go.
-    fn carve_river(&mut self, rng: &mut Rng) {
-        let along_x = rng.chance(0.5);
+    fn carve_river(&mut self, rng: &mut Rng, coast: &Coast) {
+        // Rivers flow into the sea.
+        let along_x = coast.side.is_multiple_of(2);
         let (len, across) = if along_x { (self.w, self.h) } else { (self.h, self.w) };
         let base = across as f32
             * if rng.chance(0.5) {
@@ -1175,11 +1314,15 @@ impl World {
             }
             t += 0.25;
         }
-        // Remove whatever stood where the water now is.
+        self.clear_drowned();
+    }
+
+    /// Remove buildings and props that water or a beach has taken the place of.
+    fn clear_drowned(&mut self) {
         let mut kept = Vec::new();
         for b in std::mem::take(&mut self.buildings) {
-            let wet = (b.z0..b.z1).any(|j| (b.x0..b.x1).any(|i| self.tile(i, j) == Tile::Water));
-            if wet {
+            let gone = |i, j| matches!(self.tile(i, j), Tile::Water | Tile::Sand);
+            if (b.z0..b.z1).any(|j| (b.x0..b.x1).any(|i| gone(i, j))) {
                 for j in b.z0..b.z1 {
                     for i in b.x0..b.x1 {
                         if self.tile(i, j) == Tile::Building {
@@ -1198,14 +1341,56 @@ impl World {
             .into_iter()
             .filter(|p| {
                 let r = p.kind.radius();
-                [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)]
-                    .iter()
-                    .all(|&(dx, dz)| {
-                        let (i, j) = (((p.x + dx) / TILE).floor() as i32, ((p.z + dz) / TILE).floor() as i32);
-                        self.tile(i, j) != Tile::Water
-                    })
+                let at = |x: f32, z: f32| self.tile((x / TILE).floor() as i32, (z / TILE).floor() as i32);
+                at(p.x, p.z) != Tile::Sand
+                    && [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)]
+                        .iter()
+                        .all(|&(dx, dz)| at(p.x + dx, p.z + dz) != Tile::Water)
             })
             .collect();
+    }
+
+    /// Flood one side of the map, with a beach along the shore. Pieces of road
+    /// that would run into the sea are removed up to the next crossing, so
+    /// traffic never meets a dead end in the middle of nowhere.
+    fn carve_sea(&mut self, coast: &Coast) {
+        let sea = |i: i32, j: i32| coast.reach(i, j);
+        let wet = |i: i32, j: i32| sea(i, j) > -1.0;
+        let mut keep = vec![false; (self.w * self.h) as usize];
+        // Crossings that stay need at least one road that stays.
+        for z in self.hroads.clone() {
+            for v in self.vroads.clone().windows(2) {
+                let span = || (v[0]..v[1] + 2).flat_map(|i| [(i, z), (i, z + 1)]);
+                if !span().any(|(i, j)| wet(i, j)) {
+                    span().for_each(|(i, j)| keep[(j * self.w + i) as usize] = true);
+                }
+            }
+        }
+        for x in self.vroads.clone() {
+            for h in self.hroads.clone().windows(2) {
+                let span = || (h[0]..h[1] + 2).flat_map(|j| [(x, j), (x + 1, j)]);
+                if !span().any(|(i, j)| wet(i, j)) {
+                    span().for_each(|(i, j)| keep[(j * self.w + i) as usize] = true);
+                }
+            }
+        }
+        for j in 0..self.h {
+            for i in 0..self.w {
+                let road = self.tile(i, j).is_road();
+                if road && (keep[(j * self.w + i) as usize] || !coast.near(i, j)) {
+                    continue;
+                }
+                let depth = sea(i, j);
+                if depth > 0.0 {
+                    self.set(i, j, Tile::Water);
+                } else if depth > -2.6 {
+                    self.set(i, j, Tile::Sand);
+                } else if road {
+                    self.set(i, j, Tile::Ground);
+                }
+            }
+        }
+        self.clear_drowned();
     }
 
     /// Street lamps along every sidewalk that borders a road.
@@ -1244,6 +1429,10 @@ impl World {
             loop {
                 let px = rng.rangef(-MARGIN, size.x + MARGIN);
                 let pz = rng.rangef(-MARGIN, size.z + MARGIN);
+                let t = self.tile((px / TILE).floor() as i32, (pz / TILE).floor() as i32);
+                if matches!(t, Tile::Water | Tile::Sand) {
+                    continue; // the sea goes on out there
+                }
                 if px < -3.0 || pz < -3.0 || px > size.x + 3.0 || pz > size.z + 3.0 {
                     x = px;
                     z = pz;
@@ -1308,7 +1497,7 @@ impl World {
                 .ok_or_else(|| format!("unexpected end of file, expected {what}"))
         };
         let version = match next("header")?.trim() {
-            FILE_MAGIC => 2,
+            FILE_MAGIC | FILE_MAGIC_V2 => 2,
             FILE_MAGIC_V1 => 1,
             _ => return Err("not a winter-city map (bad header)".into()),
         };
@@ -1543,12 +1732,25 @@ mod tests {
             assert!(count(Tile::Forest) > 100, "seed {seed}: forest {}", count(Tile::Forest));
             assert!(count(Tile::Field) > 100, "seed {seed}: fields {}", count(Tile::Field));
             assert!(count(Tile::Water) > 150, "seed {seed}: water {}", count(Tile::Water));
-            // Every road row and column is still complete: the river goes under bridges.
-            for &x in &w.vroads {
-                assert!((0..w.h).all(|z| w.tile(x, z).is_road() && w.tile(x + 1, z).is_road()));
+            // The river goes under bridges. Only the sea takes roads away, and
+            // then the whole piece between two crossings.
+            let coast = Coast::new(seed, DEFAULT_SIZE);
+            let check = |tiles: Vec<(i32, i32)>| {
+                // Without the two crossings, which other roads may keep.
+                let inner = &tiles[4..tiles.len() - 4];
+                let roads = inner.iter().filter(|t| w.tile(t.0, t.1).is_road()).count();
+                let sea = tiles.iter().any(|t| coast.reach(t.0, t.1) > -1.0);
+                assert_eq!(roads, if sea { 0 } else { inner.len() }, "seed {seed}: {tiles:?}");
+            };
+            for v in w.vroads.windows(2) {
+                for &z in &w.hroads {
+                    check((v[0]..v[1] + 2).flat_map(|i| [(i, z), (i, z + 1)]).collect());
+                }
             }
-            for &z in &w.hroads {
-                assert!((0..w.w).all(|x| w.tile(x, z).is_road() && w.tile(x, z + 1).is_road()));
+            for h in w.hroads.windows(2) {
+                for &x in &w.vroads {
+                    check((h[0]..h[1] + 2).flat_map(|j| [(x, j), (x + 1, j)]).collect());
+                }
             }
             // Nothing stands in the water.
             for b in &w.buildings {
@@ -1625,6 +1827,44 @@ mod tests {
     }
 
     #[test]
+    fn new_cities_have_a_coast_and_connected_roads() {
+        for seed in [1, 2, 3, 21, 77, 1234] {
+            let w = World::generate(seed, DEFAULT_SIZE);
+            let count = |t: Tile| w.tiles.iter().filter(|&&x| x == t).count();
+            let (sea, sand) = (count(Tile::Water), count(Tile::Sand));
+            assert!(sea > 700 && sand > 150, "seed {seed}: {sea} water, {sand} sand");
+            assert!(sea < w.tiles.len() / 4, "seed {seed}: too much water");
+            // The sea goes on beyond the edge of the map.
+            assert!((0..w.w).any(|k| w.tile(k, -5) == Tile::Water
+                || w.tile(-5, k) == Tile::Water
+                || w.tile(k, w.h + 5) == Tile::Water
+                || w.tile(w.w + 5, k) == Tile::Water));
+            // Every road can be reached from every other one.
+            let roads: Vec<(i32, i32)> = (0..w.h)
+                .flat_map(|j| (0..w.w).map(move |i| (i, j)))
+                .filter(|&(i, j)| w.tile(i, j).is_road())
+                .collect();
+            let mut seen = std::collections::HashSet::from([roads[roads.len() / 2]]);
+            let mut todo = vec![roads[roads.len() / 2]];
+            while let Some((i, j)) = todo.pop() {
+                for (dx, dz) in DIRS {
+                    let n = (i + dx, j + dz);
+                    if w.tile(n.0, n.1).is_road() && seen.insert(n) {
+                        todo.push(n);
+                    }
+                }
+            }
+            assert_eq!(seen.len(), roads.len(), "seed {seed}: some roads are cut off");
+            // Nothing stands in the water or on the beach.
+            for b in &w.buildings {
+                assert_eq!(w.tile(b.x0, b.z0), Tile::Building);
+            }
+            let back = World::from_text(&w.to_text()).unwrap();
+            assert!(back.tiles == w.tiles && back.buildings.len() == w.buildings.len());
+        }
+    }
+
+    #[test]
     fn buildings_block_and_roads_do_not() {
         let w = World::generate(5, DEFAULT_SIZE);
         let b = &w.buildings[0];
@@ -1632,8 +1872,11 @@ mod tests {
         let cz = (b.z0 + b.z1) as f32 * 0.5 * TILE;
         assert!(w.circle_blocked(cx, cz, 0.5));
         // Middle of a road lane, away from intersections and lamps.
-        let z = (w.hroads[1] as f32 + 1.5) * TILE;
-        let x = (w.vroads[0] as f32 + 4.5) * TILE;
+        let (i, j) = (0..w.h)
+            .flat_map(|j| (2..w.w).map(move |i| (i, j)))
+            .find(|&(i, j)| (-2..3).all(|k| w.tile(i + k, j) == Tile::RoadH))
+            .unwrap();
+        let (x, z) = ((i as f32 + 0.5) * TILE, (j as f32 + 0.5) * TILE);
         assert!(!w.circle_blocked(x, z, 0.9));
         assert!(w.circle_blocked(-1.0, z, 0.5), "map edge blocks");
     }

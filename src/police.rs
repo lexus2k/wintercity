@@ -14,9 +14,9 @@ pub const MAX_WANTED: f32 = 3.0;
 /// The police see the player up to this far, metres.
 const SIGHT: f32 = 55.0;
 /// Seconds out of sight before the wanted level starts to fall.
-const PATIENCE: f32 = 9.0;
+const PATIENCE: f32 = 6.0;
 /// Seconds an officer has to be next to the player for an arrest.
-const ARREST: f32 = 1.2;
+const ARREST: f32 = 2.5;
 
 pub const OFFICER_LOOK: PersonLook = PersonLook {
     coat: v3(0.07, 0.12, 0.34),
@@ -84,7 +84,7 @@ impl Game {
             .any(|p| near(p) && line_clear(&self.world, self.world.above(p, 1.5), self.world.above(me, 1.5)));
         self.police.unseen = if seen { 0.0 } else { self.police.unseen + dt };
         if self.police.unseen > PATIENCE {
-            self.police.wanted -= dt * 0.12;
+            self.police.wanted -= dt * 0.18;
             if self.police.wanted <= 0.0 {
                 self.stand_down();
                 self.say("The police lost your trail.");
@@ -92,11 +92,12 @@ impl Game {
             }
         }
 
-        // Reinforcements: one patrol car per star.
+        // One patrol car; a second one only at three stars.
+        let wanted_cars = if self.police.stars() >= 3 { 2 } else { 1 };
         self.police.next_car -= dt;
         let patrols = self.ai.iter().filter(|c| c.police && !c.wrecked).count();
-        if self.police.next_car <= 0.0 && patrols < self.police.stars() {
-            self.police.next_car = 4.0;
+        if self.police.next_car <= 0.0 && patrols < wanted_cars {
+            self.police.next_car = 9.0;
             if let Some(mut c) = self.spawn_ai_car(me, 45.0, 110.0) {
                 c.police = true;
                 c.roof_snow = false;
@@ -146,14 +147,15 @@ impl Game {
     }
 
     fn deploy_officer(&mut self, pos: V2) {
-        let armed = self.police.stars() >= 2;
+        // Snowballs first; pistols only against the worst.
+        let armed = self.police.stars() >= 3;
         let officer = Ped {
             officer: true,
             look: OFFICER_LOOK,
             weapon: Some(if armed { Weapon::Pistol } else { Weapon::Snowball }),
             mode: PedMode::Fight { target: Target::Player },
             mode_t: f32::INFINITY,
-            cooldown: 1.0,
+            cooldown: 2.5,
             ..Ped::at(pos)
         };
         // Take the place of someone far away, so the crowd stays the same size.
@@ -213,6 +215,38 @@ mod tests {
         assert!(run(&mut g, 120.0, |g| g.me.ko > 0.0), "arrested");
         assert_eq!(g.police.stars(), 0);
         assert!(g.peds.iter().all(|p| !p.officer || p.mode == PedMode::Walk));
+    }
+
+    #[test]
+    fn a_shootout_with_the_police_is_survivable() {
+        let mut worst = PLAYER_MAX_HP;
+        let mut total = 0.0;
+        for round in 0..10 {
+            let mut g = on_foot();
+            g.rng = Rng::new(round);
+            g.peds.clear();
+            g.ai.clear();
+            g.crime(3.0);
+            g.police.next_car = 1000.0;
+            // Out in the open, four armed officers around the player.
+            let at = g.me.pos;
+            for k in 0..4 {
+                let p = g.walk_spot_near(at + V2::from_yaw(k as f32 * 1.57) * 12.0);
+                g.deploy_officer(p);
+            }
+            for _ in 0..300 {
+                let far: Vec<V2> = g.peds.iter().map(|p| p.pos).collect();
+                g.update(1.0 / 30.0, Controls::default());
+                g.police.arrest = 0.0;
+                for (p, q) in g.peds.iter_mut().zip(far) {
+                    p.pos = q; // they keep their distance
+                }
+            }
+            worst = worst.min(g.me.hp);
+            total += g.me.hp;
+        }
+        println!("after 10 s: {:.1} hearts on average, {worst:.1} at worst", total / 10.0);
+        assert!(total / 10.0 > PLAYER_MAX_HP * 0.5, "too deadly: {}", total / 10.0);
     }
 
     #[test]

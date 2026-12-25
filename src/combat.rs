@@ -11,15 +11,18 @@ use crate::world::*;
 pub enum Weapon {
     Snowball,
     Pistol,
+    /// Explodes where it hits; only the player has one.
+    Rocket,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 2] = [Weapon::Snowball, Weapon::Pistol];
+    pub const ALL: [Weapon; 3] = [Weapon::Snowball, Weapon::Pistol, Weapon::Rocket];
 
     pub fn name(self) -> &'static str {
         match self {
             Weapon::Snowball => "Snowballs",
             Weapon::Pistol => "Pistol",
+            Weapon::Rocket => "Rocket launcher",
         }
     }
     /// Seconds between shots.
@@ -27,6 +30,7 @@ impl Weapon {
         match self {
             Weapon::Snowball => 0.45,
             Weapon::Pistol => 0.28,
+            Weapon::Rocket => 1.3,
         }
     }
     /// Muzzle speed, m/s.
@@ -34,25 +38,27 @@ impl Weapon {
         match self {
             Weapon::Snowball => 20.0,
             Weapon::Pistol => 75.0,
+            Weapon::Rocket => 34.0,
         }
     }
     pub fn gravity(self) -> f32 {
         match self {
             Weapon::Snowball => 9.0,
-            Weapon::Pistol => 0.0,
+            Weapon::Pistol | Weapon::Rocket => 0.0,
         }
     }
-    /// Damage to people and props.
+    /// Damage to people and props (a rocket's comes from the explosion).
     pub fn damage(self) -> f32 {
         match self {
             Weapon::Snowball => 1.0,
             Weapon::Pistol => 2.0,
+            Weapon::Rocket => 0.0,
         }
     }
     /// Damage to cars.
     pub fn car_damage(self) -> f32 {
         match self {
-            Weapon::Snowball => 0.0,
+            Weapon::Snowball | Weapon::Rocket => 0.0,
             Weapon::Pistol => 1.0,
         }
     }
@@ -60,12 +66,14 @@ impl Weapon {
         match self {
             Weapon::Snowball => 28.0,
             Weapon::Pistol => 60.0,
+            Weapon::Rocket => 90.0,
         }
     }
     pub fn held(self) -> Held {
         match self {
             Weapon::Snowball => Held::Snowball,
             Weapon::Pistol => Held::Pistol,
+            Weapon::Rocket => Held::Rocket,
         }
     }
 }
@@ -262,12 +270,13 @@ impl Game {
             let (col, emissive) = match s.weapon {
                 Weapon::Snowball => (v3(0.97, 0.98, 1.0), false),
                 Weapon::Pistol => (v3(1.0, 0.9, 0.5), true),
+                Weapon::Rocket => (v3(1.0, 0.6, 0.2), true),
             };
             pts.push(Point {
                 pos: s.pos,
                 col,
                 emissive,
-                big: s.weapon == Weapon::Snowball,
+                big: s.weapon != Weapon::Pistol,
             });
             if s.weapon == Weapon::Pistol {
                 // Tracer.
@@ -286,8 +295,18 @@ impl Game {
         let mut shots = std::mem::take(&mut self.shots);
         shots.retain_mut(|s| {
             s.life -= dt;
+            let rocket = s.weapon == Weapon::Rocket;
             if s.life <= 0.0 {
+                if rocket {
+                    self.blast(s.pos, s.owner);
+                }
                 return false;
+            }
+            if rocket {
+                // Smoke trail behind the flame.
+                for k in 0..3 {
+                    self.smoke(s.pos - s.vel * (dt * k as f32 / 3.0), false);
+                }
             }
             let steps = ((s.vel.len() * dt) / 0.4).ceil().max(1.0) as i32;
             let h = dt / steps as f32;
@@ -296,6 +315,10 @@ impl Game {
                 s.vel.y -= s.weapon.gravity() * h;
                 s.pos += s.vel * h;
                 if self.projectile_hit(s, prev) {
+                    if rocket {
+                        // Just before the wall, not inside it.
+                        self.blast(prev, s.owner);
+                    }
                     return false;
                 }
             }
@@ -316,6 +339,7 @@ impl Game {
         let splat = |g: &mut Game, at: V3| match s.weapon {
             Weapon::Snowball => g.burst(at, v3(0.95, 0.96, 1.0), 10, 3.0, false),
             Weapon::Pistol => g.burst(at, v3(1.0, 0.8, 0.4), 4, 4.0, true),
+            Weapon::Rocket => {} // the explosion follows
         };
         let h = p.y - self.world.height(p.x, p.z);
         if h <= 0.0 {
@@ -411,7 +435,9 @@ impl Game {
             && (self.me.pos - p.xz()).len() < 0.45
         {
             splat(self, p);
-            self.hit_player(s.weapon.damage());
+            // The police aim for the legs.
+            let officer = matches!(s.owner, Owner::Ped(k) if self.peds.get(k).is_some_and(|p| p.officer));
+            self.hit_player(s.weapon.damage() * if officer { 0.5 } else { 1.0 });
             return true;
         }
         false
@@ -514,7 +540,7 @@ impl Game {
     }
 
     pub(crate) fn hit_player_car(&mut self, dmg: f32) {
-        if self.car.hp <= 0.0 || dmg <= 0.0 {
+        if !self.car_damage || self.car.hp <= 0.0 || dmg <= 0.0 {
             return;
         }
         self.car.hp -= dmg;
@@ -529,6 +555,146 @@ impl Game {
             self.car_respawn = 8.0;
             self.say("Your car is wrecked! A new one will be delivered soon.");
         }
+    }
+
+    /// A rocket goes off: everything within a few metres suffers.
+    pub(crate) fn blast(&mut self, at: V3, owner: Owner) {
+        const REACH: f32 = 6.0;
+        let c = at.xz();
+        self.burst(at, v3(1.0, 0.75, 0.25), 60, 13.0, true);
+        for _ in 0..12 {
+            self.smoke(at, true);
+        }
+        let mut victims = self
+            .peds
+            .iter()
+            .filter(|p| p.down <= 0.0 && (p.pos - c).len() < REACH)
+            .count();
+        // High up on a wall nobody on the ground is hurt.
+        let low = at.y - self.world.height(c.x, c.z) < REACH;
+        if low {
+            for j in 0..self.peds.len() {
+                let d = self.peds[j].pos - c;
+                if d.len() < REACH {
+                    self.knock_down_ped(j, d);
+                }
+            }
+            for j in 0..self.ai.len() {
+                if !self.ai[j].wrecked && (self.ai[j].pos() - c).len() < REACH {
+                    victims += 1;
+                    self.hit_ai_car(j, 100.0);
+                }
+            }
+            for k in (0..self.parked.len()).rev() {
+                if (self.parked[k].pos - c).len() < REACH {
+                    victims += 1;
+                    self.hit_parked(k, 100.0);
+                }
+            }
+            if (self.car.pos - c).len() < REACH {
+                self.hit_player_car(8.0);
+            }
+            self.explode(c);
+        } else {
+            victims = 0;
+            self.flashes.push(Flash {
+                light: Light {
+                    pos: at,
+                    col: v3(1.0, 0.6, 0.25) * 3.0,
+                    radius: 20.0,
+                },
+                t: 0.5,
+            });
+        }
+        // Windows facing the explosion.
+        for n in [v2(1.0, 0.0), v2(-1.0, 0.0), v2(0.0, 1.0), v2(0.0, -1.0)] {
+            for a in -4..=4 {
+                for b in -4..=4 {
+                    let q = at + (n.right() * (a as f32 * 1.2)).at(b as f32 * 1.2);
+                    let (inside, outside) = (q - n.at(0.0) * 1.2, q + n.at(0.0) * 0.4);
+                    if (q - at).len() > REACH || self.world.building_at_point(outside.x, outside.y, outside.z).is_some()
+                    {
+                        continue;
+                    }
+                    let Some(bi) = self.world.building_at_point(inside.x, inside.y, inside.z) else {
+                        continue;
+                    };
+                    let key = crate::render::window_key(&self.world, q, n.at(0.0), (bi + 1) as u16);
+                    if key.is_some_and(|k| self.broken_windows.insert(k)) {
+                        self.burst(q, v3(0.7, 0.85, 1.0), 6, 5.0, false);
+                    }
+                }
+            }
+        }
+        // The wall that was hit cracks.
+        let hit = [v2(1.0, 0.0), v2(-1.0, 0.0), v2(0.0, 1.0), v2(0.0, -1.0)]
+            .iter()
+            .map(|&d| at + d.at(0.0) * 1.2)
+            .find_map(|q| self.world.building_at_point(q.x, q.y, q.z));
+        if let Some(b) = hit.filter(|&b| !self.world.razed[b]) {
+            self.crack_building(b);
+        }
+        if owner == Owner::Player {
+            self.crime(if victims > 0 { 1.0 } else { 0.5 });
+        }
+    }
+
+    /// Rockets a building stands before it collapses.
+    pub(crate) fn building_strength(&self, b: usize) -> u32 {
+        // Houses fall quickly, tower blocks take a few more.
+        (2 + (self.world.buildings[b].height / 12.0) as u32).min(6)
+    }
+
+    fn crack_building(&mut self, b: usize) {
+        let hits = self.cracks.entry(b).or_insert(0);
+        *hits += 1;
+        let (hits, need) = (*hits, self.building_strength(b));
+        if hits < need {
+            self.say(&format!("The building shakes! {} more", need - hits));
+        } else {
+            self.collapse(b);
+        }
+    }
+
+    /// The building comes down in a cloud of dust.
+    fn collapse(&mut self, b: usize) {
+        self.cracks.remove(&b);
+        let bl = self.world.buildings[b].clone();
+        let (base, id) = (self.world.base(b), b as u64 + 1);
+        let (lo, hi) = (
+            v2(bl.x0 as f32, bl.z0 as f32) * TILE,
+            v2(bl.x1 as f32, bl.z1 as f32) * TILE,
+        );
+        let spot = |rng: &mut Rng| v2(rng.rangef(lo.x, hi.x), rng.rangef(lo.z, hi.z)).at(base + rng.f32() * bl.height);
+        for _ in 0..70 {
+            let p = spot(&mut self.rng);
+            self.burst(p, bl.color * 0.8, 6, 7.0, false);
+        }
+        for _ in 0..160 {
+            let p = spot(&mut self.rng);
+            self.smoke(p, false);
+        }
+        // Whoever stands right next to it is buried in dust.
+        let near = |p: V2| p.x > lo.x - 4.0 && p.z > lo.z - 4.0 && p.x < hi.x + 4.0 && p.z < hi.z + 4.0;
+        let middle = (lo + hi) * 0.5;
+        for j in 0..self.peds.len() {
+            if near(self.peds[j].pos) {
+                let away = self.peds[j].pos - middle;
+                self.knock_down_ped(j, away);
+            }
+        }
+        if !self.in_car && near(self.me.pos) {
+            self.hit_player(2.0);
+        }
+        self.set_razed(b, true);
+        self.broken_windows.retain(|k| k >> 32 != id);
+        self.say("The building collapses!");
+    }
+
+    fn set_razed(&mut self, b: usize, razed: bool) {
+        self.world.set_razed(b, razed);
+        let ci = self.grid.index(building_anchor(&self.world.buildings[b]));
+        self.chunks[ci] = build_chunk(&self.world, &self.grid, ci);
     }
 
     fn explode(&mut self, at: V2) {
@@ -591,6 +757,12 @@ impl Game {
                 dirty.push(self.grid.index(v2(p.x, p.z)));
             }
         }
+        for b in 0..self.world.razed.len() {
+            let far = (building_anchor(&self.world.buildings[b]) - focus).len() > 200.0;
+            if self.world.razed[b] && far {
+                self.set_razed(b, false);
+            }
+        }
         if !dirty.is_empty() {
             dirty.sort_unstable();
             dirty.dedup();
@@ -622,6 +794,86 @@ mod tests {
             best = best.min((p - to).len());
         }
         assert!(best < 0.2, "closest approach {best}");
+    }
+
+    #[test]
+    fn a_rocket_wrecks_cars_and_breaks_windows() {
+        let mut g = Game::new(World::generate(77, DEFAULT_SIZE), 77);
+        g.exit_car(true);
+        // At a parked car.
+        let target = g.parked[0].pos;
+        let n = g.parked.len();
+        g.peds = vec![crate::peds::Ped::at(target + v2(3.0, 0.0))];
+        g.ai.clear();
+        let to = g.world.above(target, 0.8);
+        g.blast(to + v3(0.0, 0.2, 0.0), Owner::Player);
+        assert!(g.parked.len() < n && !g.wrecks.is_empty());
+        assert!(g.peds[0].down > 0.0);
+        assert!(g.police.stars() >= 1);
+        // At a wall: windows near the hit are gone.
+        let b = &g.world.buildings[0];
+        let z = (b.z0 + b.z1) as f32 * 0.5 * TILE;
+        let wall = v3(b.x0 as f32 * TILE - 0.3, g.world.base(0) + 1.7, z);
+        let before = g.broken_windows.len();
+        g.blast(wall, Owner::Player);
+        assert!(g.broken_windows.len() > before);
+    }
+
+    #[test]
+    fn rockets_fly_and_explode_where_they_hit() {
+        let mut g = Game::new(World::generate(77, DEFAULT_SIZE), 77);
+        g.exit_car(true);
+        g.peds.clear();
+        g.ai.clear();
+        g.action(crate::input::Action::Weapon(2));
+        assert_eq!(g.weapon(), Weapon::Rocket);
+        g.action(crate::input::Action::Fire);
+        assert_eq!(g.shots.len(), 1);
+        let mut flash = false;
+        for _ in 0..200 {
+            g.update(1.0 / 30.0, Default::default());
+            flash |= g.flashes.iter().any(|f| f.light.radius > 15.0);
+        }
+        assert!(g.shots.is_empty() && flash, "it has gone off");
+        assert_eq!(g.me.ko, 0.0, "far enough away from the player");
+    }
+
+    #[test]
+    fn enough_rockets_bring_a_building_down() {
+        let mut g = Game::new(World::generate(77, DEFAULT_SIZE), 77);
+        g.exit_car(true);
+        g.peds.clear();
+        let b = (0..g.world.buildings.len())
+            .max_by(|&a, &b| g.world.buildings[a].height.total_cmp(&g.world.buildings[b].height))
+            .unwrap();
+        let bl = g.world.buildings[b].clone();
+        let mid = v2((bl.x0 + bl.x1) as f32, (bl.z0 + bl.z1) as f32) * (TILE * 0.5);
+        let inside = mid.at(g.world.base(b) + bl.height * 0.5);
+        let wall = v3(bl.x0 as f32 * TILE - 0.3, g.world.base(b) + 4.0, mid.z);
+        let need = g.building_strength(b);
+        assert!((3..=6).contains(&need));
+        for k in 0..need {
+            assert_eq!(
+                g.world.building_at_point(inside.x, inside.y, inside.z),
+                Some(b),
+                "after {k} rockets"
+            );
+            g.blast(wall, Owner::Player);
+        }
+        assert!(g.world.razed[b]);
+        assert_eq!(
+            g.world.building_at_point(inside.x, inside.y, inside.z),
+            None,
+            "the way is clear"
+        );
+        assert!(g.world.circle_blocked(mid.x, mid.z, 0.5), "rubble still blocks cars");
+        // The save remembers it.
+        let back = crate::save::from_text(&crate::save::to_text(&g, 1)).unwrap();
+        assert!(back.world.razed[b]);
+        // Far away from the player it is rebuilt.
+        g.me.pos = mid + v2(if mid.x > 320.0 { -300.0 } else { 300.0 }, 0.0);
+        g.repair_city();
+        assert!(!g.world.razed[b]);
     }
 
     #[test]

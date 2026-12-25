@@ -128,7 +128,8 @@ impl World {
     pub fn stand(&self, p: V2, yaw: f32, half_len: f32, half_wid: f32) -> Stand {
         let f = V2::from_yaw(yaw);
         let r = f.right();
-        let h = |q: V2| self.height(q.x, q.z);
+        // The bottom drops away from the shore, so a car in the water sinks.
+        let h = |q: V2| self.height(q.x, q.z) - (self.water_depth(q) * 0.3).min(0.8);
         let (front, back) = (h(p + f * half_len), h(p - f * half_len));
         let (right, left) = (h(p + r * half_wid), h(p - r * half_wid));
         let fwd = (f * (2.0 * half_len)).at(front - back).norm();
@@ -232,20 +233,23 @@ impl World {
     /// Returns which corners touch water, and the bodies of water.
     fn level_water(&self, t: &mut Terrain) -> (Vec<bool>, Vec<Water>) {
         let water = |i: i32, j: i32| self.tile(i, j) == Tile::Water;
-        let mut seen = vec![false; (self.w * self.h) as usize];
+        // Including the sea around the map.
+        let cell = |i: i32, j: i32| ((j + PAD) * (self.w + 2 * PAD) + i + PAD) as usize;
+        let inside = |i: i32, j: i32| i >= -PAD && j >= -PAD && i < self.w + PAD && j < self.h + PAD;
+        let mut seen = vec![false; ((self.w + 2 * PAD) * (self.h + 2 * PAD)) as usize];
         let mut bodies: Vec<Water> = Vec::new();
         // Level and distance (in tiles) to the nearest water of every corner.
         let mut near: Vec<Option<(f32, f32, i32)>> = vec![None; t.corners.len()];
         let mut queue = VecDeque::new();
-        for j in 0..self.h {
-            for i in 0..self.w {
-                if !water(i, j) || seen[(j * self.w + i) as usize] {
+        for j in -PAD..self.h + PAD {
+            for i in -PAD..self.w + PAD {
+                if !water(i, j) || seen[cell(i, j)] {
                     continue;
                 }
                 // One body of water, even if a road or crossing divides it: water
                 // that close has to have the same level.
                 let mut body = vec![(i, j)];
-                seen[(j * self.w + i) as usize] = true;
+                seen[cell(i, j)] = true;
                 let mut k = 0;
                 while k < body.len() {
                     let (a, b) = body[k];
@@ -253,8 +257,8 @@ impl World {
                     for dz in -3..=3 {
                         for dx in -3..=3 {
                             let (a, b) = (a + dx, b + dz);
-                            if water(a, b) && !seen[(b * self.w + a) as usize] {
-                                seen[(b * self.w + a) as usize] = true;
+                            if inside(a, b) && water(a, b) && !seen[cell(a, b)] {
+                                seen[cell(a, b)] = true;
                                 body.push((a, b));
                             }
                         }

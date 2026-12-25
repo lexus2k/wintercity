@@ -235,9 +235,53 @@ pub fn building_anchor(b: &Building) -> V2 {
     v2((b.x0 + b.x1) as f32 * 0.5 * TILE, (b.z0 + b.z1) as f32 * 0.5 * TILE)
 }
 
+/// The open sea beyond the last chunks, so it reaches the horizon.
+fn open_sea(out: &mut Vec<Tri>, world: &World, grid: &ChunkGrid, ci: usize) {
+    const FAR: f32 = 260.0;
+    let (ci, cj) = (ci as i32 % grid.nx, ci as i32 / grid.nx);
+    let (ax, az) = (grid.x0 + ci as f32 * CHUNK_M, grid.z0 + cj as f32 * CHUNK_M);
+    let (bx, bz) = (ax + CHUNK_M, az + CHUNK_M);
+    let mut m = Mesh {
+        out,
+        mat: M_GROUND,
+        id: 0,
+    };
+    let mut sheet = |x0: f32, z0: f32, x1: f32, z1: f32| {
+        let (i, j) = (
+            ((x0 + x1) * 0.5 / TILE).floor() as i32,
+            ((z0 + z1) * 0.5 / TILE).floor() as i32,
+        );
+        if world.tile(i, j) == Tile::Water {
+            let y = world.corner_height(i, j);
+            m.quad(v3(x0, y, z0), v3(x1, y, z0), v3(x1, y, z1), v3(x0, y, z1), V3::UP, SNOW);
+        }
+    };
+    let ends = |c: i32, n: i32, lo: f32, hi: f32| {
+        let below = (c == 0).then_some((lo - FAR, lo));
+        let above = (c == n - 1).then_some((hi, hi + FAR));
+        [below, above].into_iter().flatten().collect::<Vec<_>>()
+    };
+    let (xs, zs) = (ends(ci, grid.nx, ax, bx), ends(cj, grid.nz, az, bz));
+    for k in 0..(CHUNK_M / TILE) as i32 {
+        let o = k as f32 * TILE;
+        for &(x0, x1) in &xs {
+            sheet(x0, az + o, x1, az + o + TILE);
+        }
+        for &(z0, z1) in &zs {
+            sheet(ax + o, z0, ax + o + TILE, z1);
+        }
+    }
+    for &(x0, x1) in &xs {
+        for &(z0, z1) in &zs {
+            sheet(x0, z0, x1, z1);
+        }
+    }
+}
+
 /// The ground of a chunk: two triangles per tile, split like `World::height`.
 pub fn ground_mesh(out: &mut Vec<Tri>, world: &World, grid: &ChunkGrid, ci: usize) {
     const N: i32 = (CHUNK_M / TILE) as i32;
+    open_sea(out, world, grid, ci);
     let first = |c0: f32, k: i32| ((c0 + k as f32 * CHUNK_M) / TILE).round() as i32;
     let i0 = first(grid.x0, ci as i32 % grid.nx);
     let j0 = first(grid.z0, ci as i32 / grid.nx);
@@ -516,8 +560,50 @@ fn prop_shape(out: &mut Vec<Tri>, world: &World, pi: usize) {
 pub fn building_mesh(out: &mut Vec<Tri>, world: &World, bi: usize, b: &Building, season: Season) {
     let start = out.len();
     let (base, foot) = world.terrain.footing[bi];
+    if world.razed[bi] {
+        rubble_mesh(out, world, bi);
+        return;
+    }
     building_shape(out, bi, b, season, foot - base);
     lift(&mut out[start..], base);
+}
+
+/// A heap of broken walls where a building stood.
+pub fn rubble_mesh(out: &mut Vec<Tri>, world: &World, bi: usize) {
+    let b = &world.buildings[bi];
+    let (base, foot) = world.terrain.footing[bi];
+    let (ax, az) = (b.x0 as f32 * TILE, b.z0 as f32 * TILE);
+    let (bx, bz) = (b.x1 as f32 * TILE, b.z1 as f32 * TILE);
+    let grey = v3(0.54, 0.53, 0.52);
+    let mut m = Mesh {
+        out,
+        mat: M_PLAIN,
+        id: 0,
+    };
+    let c = v2((ax + bx) * 0.5, (az + bz) * 0.5);
+    m.obox(
+        c,
+        0.0,
+        (bx - ax) * 0.5,
+        (bz - az) * 0.5,
+        foot,
+        base + 0.1,
+        b.color * 0.6,
+    );
+    let n = ((bx - ax) * (bz - az) / 7.0) as u32;
+    for k in 0..n {
+        let r = |q: u32| hashf(hash3(bi as i32, k as i32, q as i32));
+        let p = v2(lerp(ax + 0.8, bx - 0.8, r(1)), lerp(az + 0.8, bz - 0.8, r(2)));
+        // Higher towards the middle.
+        let edge = (p.x - ax).min(bx - p.x).min(p.z - az).min(bz - p.z);
+        let top = 0.5 + (RUBBLE - 0.5) * clamp(edge / 4.0, 0.0, 1.0) * (0.5 + 0.5 * r(3));
+        let col = if r(4) < 0.45 {
+            b.color * 0.75
+        } else {
+            grey * (0.7 + 0.6 * r(5))
+        };
+        m.obox(p, r(6) * 3.0, 0.5 + r(7) * 1.1, 0.3 + r(8) * 0.7, base, base + top, col);
+    }
 }
 
 /// The same around height 0; the walls start at `foot` (below 0).
@@ -1069,6 +1155,7 @@ pub enum Held {
     Nothing,
     Snowball,
     Pistol,
+    Rocket,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1107,6 +1194,7 @@ pub fn person_mesh(out: &mut Vec<Tri>, pos: V2, yaw: f32, look: &PersonLook, pos
         m.lbox(pos, yaw, 0.3, 0.3, 0.3, 0.07, 1.25, 1.38, look.coat * 0.85);
         let (col, hl) = match pose.held {
             Held::Snowball => (SNOW, 0.09),
+            Held::Rocket => (v3(0.25, 0.32, 0.18), 0.55),
             _ => (v3(0.08, 0.08, 0.09), 0.14),
         };
         m.lbox(pos, yaw, 0.65, 0.3, hl, 0.06, 1.26, 1.42, col);

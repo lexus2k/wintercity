@@ -69,6 +69,16 @@ fields are `pub` or `pub(crate)` on purpose.
   order matters: hills, plateau of the Christmas tree, water, smoothing,
   `settle`, roads. `Building::height` counts from `World::base` (highest ground
   at its walls); walls reach down to `footing.1` as a foundation.
+- **Sea**: `Coast` (from the seed) says how far inside the sea a tile is;
+  `carve_sea` removes whole pieces of road between crossings, so the road grid
+  has gaps: check `lane_ok` before assuming a road. `World::tile` continues
+  water and sand beyond the map edge.
+- **Water and cars**: water is not a wall. `Game::wading` measures the distance
+  from the shore, `drive` brakes and stops at `MAX_WADING`; only bridges
+  (`World::car_blocked`) are solid. People use `circle_blocked`, which is.
+- **Shader size**: drivers inline every call. Call `light`, `sky`, `road` and
+  `snow_surface` from one place only; calling `light` from every material made
+  the first frame take 30 s.
 - **Hardware only**: `Gpu::new` refuses software adapters (`is_software`), and
   the terminal takes over. Keep per-frame work on the graphics card: cars and
   people are instances of meshes uploaded once (`models::Mesh` is the key,
@@ -138,7 +148,7 @@ fields are `pub` or `pub(crate)` on purpose.
   so old saves keep loading; add new state there. New `Game` state that should
   survive a reload must be added to `to_text`/`from_text` and to the round-trip
   test. NPCs are not saved; `repopulate` spawns them around the player.
-- **Map file** (`World::to_text`): text with a `WINTERCITY 2` header and a
+- **Map file** (`World::to_text`): text with a `WINTERCITY 3` header (2 = no sand) and a
   `districts` line. `WINTERCITY 1` maps (no seasons) still load as an all-winter
   city. Changing the format means bumping the magic and keeping old maps either
   loadable or cleanly rejected. The loader falls back to generating a new city.

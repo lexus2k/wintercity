@@ -47,6 +47,7 @@ enum Item {
     View,
     Colors,
     Minimap,
+    CarDamage,
     /// Shown but not selectable (empty load slot, text on the controls page).
     Info,
     Back,
@@ -66,7 +67,7 @@ const CONTROLS: [&str; 16] = [
     "Arrows      drive / walk",
     "Space       handbrake / fire",
     "F           fire",
-    "1 2 W       choose weapon",
+    "1 2 3 W     choose weapon",
     "E Enter     get in / out of any car nearby",
     "H           horn",
     "M           minimap",
@@ -110,6 +111,10 @@ impl Menu {
                 ("Load game".into(), Item::Goto(Page::Load)),
                 ("Save game".into(), Item::Goto(Page::Save)),
                 ("Rendering".into(), Item::Goto(Page::Rendering)),
+                (
+                    format!("Car damage   < {} >", if s.car_damage { "on" } else { "off" }),
+                    Item::CarDamage,
+                ),
                 ("Controls".into(), Item::Goto(Page::Controls)),
                 ("Quit".into(), Item::Do(Command::Quit)),
             ],
@@ -228,6 +233,10 @@ impl Menu {
                     }
                     Item::Look => {
                         next.look = s.look.step(if back { -1 } else { 1 });
+                        Command::Settings(next)
+                    }
+                    Item::CarDamage => {
+                        next.car_damage = !s.car_damage;
                         Command::Settings(next)
                     }
                     Item::Minimap => {
@@ -440,6 +449,17 @@ mod tests {
             Quality::High,
             "same row in the window"
         );
+    }
+
+    #[test]
+    fn car_damage_is_off_until_switched_on_in_the_main_menu() {
+        use MenuKey::*;
+        assert!(!Settings::default().car_damage);
+        let mut m = Menu::new();
+        match press(&mut m, &[Down, Down, Down, Down, Down, Enter]) {
+            Command::Settings(s) => assert!(s.car_damage),
+            c => panic!("expected settings, got {c:?}"),
+        }
     }
 
     #[test]
