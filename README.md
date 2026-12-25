@@ -14,6 +14,12 @@ The window can also look like a terminal: with *Look* set to `ascii` or
 `ascii-small` the graphics card draws the scene as coloured characters, much
 smaller ones than a terminal could show.
 
+| 3D window, isometric view | 3D window, first person |
+| --- | --- |
+| ![Snowy crossing with traffic lights, cars and tyre tracks by day](docs/screenshots/window-day.jpg) | ![The lit Christmas tree on the central square at night](docs/screenshots/window-night.jpg) |
+| **3D window, ASCII look** | **Terminal** |
+| ![The Christmas tree drawn with small coloured characters](docs/screenshots/window-ascii.jpg) | ![The same crossing as coloured characters in a terminal](docs/screenshots/terminal-ascii.jpg) |
+
 ## Running
 
 ```sh
