@@ -11,7 +11,7 @@ the terminal or in a 3D accelerated window (Rust; `crossterm`, plus `wgpu` and
 | --- | --- |
 | Build | `make` (release) |
 | Play | `make run`, `make run-window`, `make run ARGS="--seed 42"` |
-| Windows program | `make windows` → `dist/winter-city.exe` (`LLVM_MINGW=` reuses a compiler) |
+| Windows program | `make windows` → `dist/winter-city.exe`, `make run-windows` also starts it from WSL (`LLVM_MINGW=` reuses a compiler) |
 | All checks (run before handing work back) | `make check` = fmt-check + clippy `-D warnings` + tests |
 | Format | `make fmt` |
 | Look at the 3D window | `make snapshot-gpu`, then `snapshots/gpu/*.png` (also prints ms per quality level) |

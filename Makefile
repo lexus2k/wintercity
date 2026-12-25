@@ -10,7 +10,7 @@ SNAP_SEED ?= 1234
 ARGS     ?=
 
 .DEFAULT_GOAL := build
-.PHONY: help build debug run run-new run-window windows snapshot-gpu test fmt fmt-check clippy check snapshot install uninstall clean
+.PHONY: help build debug run run-new run-window windows run-windows snapshot-gpu test fmt fmt-check clippy check snapshot install uninstall clean
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | \
@@ -33,6 +33,9 @@ run-window: build ## Play in a 3D accelerated window
 
 windows: ## Build dist/winter-city.exe (works from Linux and WSL)
 	./tools/build_windows.sh
+
+run-windows: windows ## From WSL: build and play the Windows version
+	./dist/winter-city.exe $(ARGS)
 
 test: ## Run all unit tests
 	$(CARGO) test

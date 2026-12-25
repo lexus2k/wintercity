@@ -29,7 +29,8 @@ cargo run --release -- --window     # in a 3D window
 
 The menu (Rendering → Display) switches between the two while you play, and
 the choice is remembered. `make windows` builds `dist/winter-city.exe` from
-Linux or WSL; it needs no installation and opens the window by default.
+Linux or WSL; it needs no installation and opens the window by default. From
+WSL, `make run-windows` builds and starts it in one go.
 `cargo build --release --no-default-features` builds only the terminal
 version, without the graphics libraries.
 
