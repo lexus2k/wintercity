@@ -14,11 +14,13 @@ The window can also look like a terminal: with *Look* set to `ascii` or
 `ascii-small` the graphics card draws the scene as coloured characters, much
 smaller ones than a terminal could show.
 
-| 3D window, isometric view | 3D window, first person |
+| Sea coast | Rocket launcher |
 | --- | --- |
-| ![Snowy crossing with traffic lights, cars and tyre tracks by day](docs/screenshots/window-day.jpg) | ![The lit Christmas tree on the central square at night](docs/screenshots/window-night.jpg) |
+| ![A town at the beach, with a red car standing in the surf](docs/screenshots/window-coast.jpg) | ![A rocket explodes next to the Christmas tree at night](docs/screenshots/window-rocket.jpg) |
+| **Hills in autumn, first person** | **The central square at night** |
+| ![A farmhouse on a stone foundation between hilly fields](docs/screenshots/window-hills.jpg) | ![The lit Christmas tree seen from the street](docs/screenshots/window-night.jpg) |
 | **3D window, ASCII look** | **Terminal** |
-| ![The Christmas tree drawn with small coloured characters](docs/screenshots/window-ascii.jpg) | ![The same crossing as coloured characters in a terminal](docs/screenshots/terminal-ascii.jpg) |
+| ![A summer suburb drawn with small coloured characters](docs/screenshots/window-ascii.jpg) | ![A snowy crossing as coloured characters in a terminal](docs/screenshots/terminal-ascii.jpg) |
 
 ## Running
 
