@@ -449,27 +449,34 @@ fn is_broken(key: vec2<u32>) -> bool {
 }
 
 // Facade: brickwork with a grid of windows (same layout as render::window_key).
-fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, height: f32, base: vec3<f32>, w: f32) -> vec3<f32> {
+fn wall(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, id: u32, floor0: f32, height: f32, base: vec3<f32>, w: f32) -> vec3<f32> {
+    let y = p.y - floor0;  // above the ground floor
     let side_x = abs(n.x) > 0.5;
     let u = select(p.x, p.z, side_x);
-    let f = vec2(fract(u / 2.5), fract(p.y / 3.0));
+    if (y < 0.0) {
+        // Stone foundation on the downhill side.
+        let b = vec2(u + floor(y * 2.0) * 0.5, y * 2.0);
+        let gap = max(1.0 - stripes(b.x, 1.0, 0.94, w), 1.0 - stripes(b.y, 1.0, 0.90, w * 2.0));
+        return light(p, n, v, mix(base, vec3(0.42, 0.42, 0.44), 0.7) * (0.62 + 0.2 * cell(b)) * (1.0 - 0.35 * gap), 0.0);
+    }
+    let f = vec2(fract(u / 2.5), fract(y / 3.0));
     let near = clamp(1.2 - w * 12.0, 0.0, 1.0);
-    let brick = vec2(u * 2.0 + floor(p.y * 4.0) * 0.5, p.y * 4.0);
+    let brick = vec2(u * 2.0 + floor(y * 4.0) * 0.5, y * 4.0);
     let mortar = max(1.0 - stripes(brick.x, 1.0, 0.92, w * 2.0), 1.0 - stripes(brick.y, 1.0, 0.86, w * 4.0));
     var alb = base * (1.0 - 0.14 * mortar * near) * (0.95 + 0.1 * mix(0.5, cell(brick), near));
     alb *= 1.0 - 0.13 * band(f.y - 0.04, 0.04, w / 3.0);
-    alb *= mix(0.72, 1.0, smoothstep(0.0, 2.2, p.y)); // grime and shade near the street
+    alb *= mix(0.72, 1.0, smoothstep(0.0, 2.2, y)); // grime and shade near the street
     // Distance inside the window opening, in metres (negative = outside).
     let half = vec2(0.70, 0.675);
     let c = (f - vec2(0.5, 0.575)) * vec2(2.5, 3.0);
     let inside = min(half.x - abs(c.x), half.y - abs(c.y));
-    if (p.y >= height - 1.2 || inside < -0.14) { return light(p, n, v, alb, 0.0); }
+    if (y >= height - 1.2 || inside < -0.14) { return light(p, n, v, alb, 0.0); }
     let frame = vec3(0.80, 0.80, 0.78);
     let sill = c.y < -half.y + 0.02 && inside < 0.02;
     if (inside < 0.0) { return light(p, n, v, mix(alb, frame, select(0.55, 0.95, sill)), 0.0); }
     var side = 4u;
     if (n.x > 0.5) { side = 1u; } else if (n.x < -0.5) { side = 2u; } else if (n.z > 0.5) { side = 3u; }
-    let key = vec2((side << 28u) | ((u32(floor(p.y / 3.0)) & 0xFFFu) << 16u) | (u32(i32(floor(u / 2.5))) & 0xFFFFu), id);
+    let key = vec2((side << 28u) | ((u32(floor(y / 3.0)) & 0xFFFu) << 16u) | (u32(i32(floor(u / 2.5))) & 0xFFFFu), id);
     let bars = max(1.0 - smoothstep(0.05, 0.05 + w, inside), max(band(c.x, 0.03, w), band(c.y - 0.2, 0.025, w)));
     if (g.counts.w > 1u && is_broken(key)) {
         // A dark hole with shards left in the frame.
@@ -510,6 +517,7 @@ struct VOut {
     @location(2) col: vec3<f32>,
     @location(3) @interpolate(flat) info: u32,
     @location(4) @interpolate(flat) aux: f32,
+    @location(5) @interpolate(flat) top: f32,  // walls: height of the building
 };
 
 fn is_hidden(id: u32) -> bool {
@@ -525,29 +533,32 @@ fn vs_static(v: VIn) -> VOut {
     o.clip = g.vp * vec4(v.pos, 1.0);
     let id = v.info >> 8u;
     if (id != 0u && g.counts.z > 0u && is_hidden(id)) { o.clip = vec4(2.0, 2.0, 2.0, 1.0); }
-    o.pos = v.pos; o.nrm = v.nrm.xyz; o.col = v.col.rgb; o.info = v.info; o.aux = v.aux;
+    o.pos = v.pos; o.nrm = v.nrm.xyz; o.col = v.col.rgb; o.info = v.info; o.aux = v.aux; o.top = v.col.a * 255.0;
     return o;
 }
 @vertex
 fn vs_dynamic(v: VIn) -> VOut {
     var o: VOut;
     o.clip = g.vp * vec4(v.pos, 1.0);
-    o.pos = v.pos; o.nrm = v.nrm.xyz; o.col = v.col.rgb; o.info = v.info; o.aux = v.aux;
+    o.pos = v.pos; o.nrm = v.nrm.xyz; o.col = v.col.rgb; o.info = v.info; o.aux = v.aux; o.top = v.col.a * 255.0;
     return o;
 }
 @vertex
 fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> { return g.light_vp * vec4(pos, 1.0); }
 
 // Cars and people: a shared mesh, placed and coloured per instance.
-struct Inst { @location(5) place: vec4<f32>, @location(6) a: vec4<f32>, @location(7) b: vec4<f32> };
-fn turn(p: vec3<f32>, i: vec4<f32>) -> vec3<f32> { return vec3(p.x * i.z - p.z * i.w, p.y, p.x * i.w + p.z * i.z); }
+struct Inst {
+    @location(5) pos: vec3<f32>, @location(6) f: vec3<f32>, @location(7) u: vec3<f32>,
+    @location(8) a: vec4<f32>, @location(9) b: vec4<f32>,
+};
+fn turn(p: vec3<f32>, f: vec3<f32>, u: vec3<f32>) -> vec3<f32> { return f * p.x + u * p.y + cross(f, u) * p.z; }
 
 @vertex
 fn vs_inst(v: VIn, i: Inst) -> VOut {
     var o: VOut;
-    o.pos = turn(v.pos, i.place) + vec3(i.place.x, 0.0, i.place.y);
+    o.pos = turn(v.pos, i.f, i.u) + i.pos;
     o.clip = g.vp * vec4(o.pos, 1.0);
-    o.nrm = turn(v.nrm.xyz, i.place);
+    o.nrm = turn(v.nrm.xyz, i.f, i.u);
     let slot = u32(v.col.a * 255.0 + 0.5);
     o.col = v.col.rgb;
     if (slot == 1u) { o.col *= i.a.rgb; }
@@ -558,8 +569,8 @@ fn vs_inst(v: VIn, i: Inst) -> VOut {
     return o;
 }
 @vertex
-fn vs_shadow_inst(@location(0) pos: vec3<f32>, @location(5) place: vec4<f32>) -> @builtin(position) vec4<f32> {
-    return g.light_vp * vec4(turn(pos, place) + vec3(place.x, 0.0, place.y), 1.0);
+fn vs_shadow_inst(@location(0) pos: vec3<f32>, @location(5) at: vec3<f32>, @location(6) f: vec3<f32>, @location(7) u: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return g.light_vp * vec4(turn(pos, f, u) + at, 1.0);
 }
 
 @fragment
@@ -574,7 +585,7 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     switch (i.info & 255u) {
         case M_GROUND: {
             let s = ground(p.xz, w);
-            n = normalize(vec3(-s.bump.x, 1.0, -s.bump.y));
+            n = normalize(n + vec3(-s.bump.x, 0.0, -s.bump.y));
             c = light(p, n, v, s.alb, s.gloss);
             if (s.gloss > 0.25) {
                 var r = reflect(-v, n);
@@ -583,7 +594,7 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
                 c += sky(r, false) * (fres + 0.10 * s.gloss) * s.gloss;
             }
         }
-        case M_WALL: { c = wall(p, n, v, i.info >> 8u, i.aux, i.col, wy); }
+        case M_WALL: { c = wall(p, n, v, i.info >> 8u, i.aux, i.top, i.col, wy); }
         case M_ROOF: {
             let t = stripes(p.y + (p.x + p.z) * 0.02, 0.35, 0.85, wy);
             c = light(p, n, v, i.col * (0.75 + 0.25 * t) * (0.92 + 0.16 * noise(p.xz * 1.5)), 0.05);
@@ -681,7 +692,7 @@ fn vs_weather(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) ->
     if (season == SPRING) { fall = 10.0 + 3.0 * r.w; }
     if (season == AUTUMN) { fall = 0.7 + 0.5 * r.w; if (r.z > 0.09) { return o; } }
     let y = fract(r.z * 97.0 + r.x - t * fall / tall) * tall;
-    let p = vec3(q.x, y, q.y);
+    let p = vec3(q.x, y + g.centre.y - 7.0, q.y);
     if (distance(p, g.eye.xyz) < select(0.7, 2.2, g.weather.w > 0.5)) { return o; }
     let c = corner(i);
     let lit = clamp(g.ambient.rgb * 1.1 + vec3(0.30), vec3(0.0), vec3(1.0));

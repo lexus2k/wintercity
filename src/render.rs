@@ -445,7 +445,11 @@ impl Renderer {
                     c
                 } else {
                     let p = self.pos[i];
-                    let n = self.nrm[i];
+                    let mut n = self.nrm[i];
+                    if mat == M_GROUND || mat == M_SHADOW {
+                        // Rounded hills instead of visible triangles.
+                        n = f.world.ground_normal(p.x, p.z);
+                    }
                     let (albedo, emissive) = match mat {
                         M_GROUND => {
                             let (a, t) = tracked(f, p, ground_albedo(f.world, p, f.time));
@@ -1033,10 +1037,12 @@ pub fn window_key(world: &World, p: V3, n: V3, id: u16) -> Option<u64> {
         .buildings
         .get((id as usize).wrapping_sub(1))
         .map_or(10.0, |b| b.height);
+    // Floors are counted from the building's own base, not from sea level.
+    let y = p.y - world.base((id as usize).wrapping_sub(1));
     let u = if n.x.abs() > 0.5 { p.z } else { p.x };
-    let fy = fract(p.y / 3.0);
+    let fy = fract(y / 3.0);
     let fu = fract(u / 2.5);
-    if p.y >= height - 1.2 || p.y < 0.0 || !(0.35..0.8).contains(&fy) || !(0.22..0.78).contains(&fu) {
+    if y >= height - 1.2 || y < 0.0 || !(0.35..0.8).contains(&fy) || !(0.22..0.78).contains(&fu) {
         return None;
     }
     let side: u64 = if n.x > 0.5 {
@@ -1048,7 +1054,7 @@ pub fn window_key(world: &World, p: V3, n: V3, id: u16) -> Option<u64> {
     } else {
         4
     };
-    let floor = (p.y / 3.0).floor() as u64;
+    let floor = (y / 3.0).floor() as u64;
     let col = (u / 2.5).floor() as i64 as u64 & 0xFFFF;
     Some((id as u64) << 32 | side << 28 | (floor & 0xFFF) << 16 | col)
 }
@@ -1057,7 +1063,12 @@ pub fn window_key(world: &World, p: V3, n: V3, id: u16) -> Option<u64> {
 fn wall(world: &World, env: &Env, broken: &HashSet<u64>, p: V3, n: V3, id: u16, base: V3) -> (V3, V3) {
     let Some(key) = window_key(world, p, n, id) else {
         // Banding between floors makes the facade read better from far away.
-        let band = if fract(p.y / 3.0) < 0.08 { 0.85 } else { 1.0 };
+        let y = p.y - world.base((id as usize).wrapping_sub(1));
+        if y < 0.0 {
+            // Stone foundation on the downhill side.
+            return (base.lerp(v3(0.42, 0.42, 0.44), 0.7) * 0.75, V3::ZERO);
+        }
+        let band = if fract(y / 3.0) < 0.08 { 0.85 } else { 1.0 };
         return (base * band, V3::ZERO);
     };
     if !broken.is_empty() && broken.contains(&key) {
@@ -1168,7 +1179,7 @@ mod tests {
         let world = World::generate(1, 40);
         let (_, chunks) = build_static(&world);
         let c = world.size_m() * 0.5;
-        let cam = Camera::ortho(c.at(0.0), v3(-0.6, -0.6, -0.6), 40.0, 1.5);
+        let cam = Camera::ortho(world.above(c, 0.0), v3(-0.6, -0.6, -0.6), 40.0, 1.5);
         let shot = |threads: usize, world: &World| {
             let mut r = Renderer::new(150, 100);
             r.threads = threads;

@@ -146,6 +146,10 @@ recent Ghostty, …) holding several keys at once works too.
   orange), roofs, the weather (snow, rain, falling leaves, clear summer skies),
   rivers (frozen in winter) and the roads: snow is slippery, dry asphalt grips.
   The status line shows the season you are in.
+- **Hills**: the whole map rolls up and down, streets included. Climbing slows
+  the car, going down speeds it up, and on snow you had better brake early.
+  Houses stand on stone foundations; rivers and ponds lie in their valleys. The
+  minimap shades the slopes.
 - **City and countryside**: the map is 640 m across. Tall buildings in the
   centre give way to suburbs with houses and gardens, then forests, farm fields
   and meadows with ponds. A river winds through, and roads cross it on bridges.
@@ -197,6 +201,7 @@ recent Ghostty, …) holding several keys at once works too.
 | `src/peds.rs` | pedestrians and their combat behaviour |
 | `src/police.rs` | wanted level, patrol cars, arrests |
 | `src/minimap.rs` | the minimap for both displays |
+| `src/terrain.rs` | hills: height of the ground everywhere |
 | `src/tracks.rs` | tyre tracks and footprints |
 | `src/menu.rs` | pause menu: pages, navigation, drawing as a text overlay |
 | `src/save.rs` | save slots, autosave, remembered settings |

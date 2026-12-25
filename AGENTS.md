@@ -28,6 +28,7 @@ slow without optimisation, so `cargo test` and `cargo build` are fast enough.
 | `src/app.rs` | `App`: what both front ends share (keys, menu commands, settings, saves) |
 | `src/gpu/` | 3D window: `mod.rs` winit front end, `draw.rs` wgpu renderer, `models.rs` detailed meshes, `ui.rs` text atlas, `shader.wgsl`, `post.wgsl`, `ascii.wgsl` |
 | `src/police.rs` | Wanted level, patrol cars, officers, arrests |
+| `src/terrain.rs` | Hills: corner heights, water levels, road levelling, `Stand` (tilt), building foundations |
 | `src/minimap.rs` | Minimap dots for both displays |
 | `src/tracks.rs` | Map of tyre tracks and footprints |
 | `src/game.rs` | `Game` state, player car + walker, cameras, cutaway, `Scene` assembly, status line, `scenes()` |
@@ -58,6 +59,16 @@ fields are `pub` or `pub(crate)` on purpose.
   game; `Gpu::sync_city` compares them. Replace chunks only via `build_chunk`.
 - **GPU limits**: WebGL 2 level only (no storage buffers), so old integrated
   graphics work. `Globals` in `draw.rs` mirrors the shader struct field by field.
+- **The ground is not at 0.** Never write `pos.at(h)` for something above the
+  ground; use `World::above(pos, h)`, and `World::stand` for things that tilt
+  with the slope. Models are built around height 0 and moved with `scene::put`,
+  `scene::lift` or an instance. `World::height` and `scene::ground_mesh` must
+  split tiles the same way.
+- **Heights follow from the seed** (`raise_hills`, called in `finalize`) and are
+  not in the map file, so changing the formula changes existing cities. The
+  order matters: hills, plateau of the Christmas tree, water, smoothing,
+  `settle`, roads. `Building::height` counts from `World::base` (highest ground
+  at its walls); walls reach down to `footing.1` as a foundation.
 - **Hardware only**: `Gpu::new` refuses software adapters (`is_software`), and
   the terminal takes over. Keep per-frame work on the graphics card: cars and
   people are instances of meshes uploaded once (`models::Mesh` is the key,
@@ -149,7 +160,7 @@ fields are `pub` or `pub(crate)` on purpose.
    open the PNGs. Add a scene to `game::scenes()` when you change something
    visual. Each scene is also written as `*.cells` per text charset and drawn
    with a monospace font by `tools/cells2png.py`. The `--snapshot` timings are a quick performance check: one frame
-   at 200×112 px takes about 2–5 ms (8 threads).
+   at 200×112 px takes about 3–9 ms (8 threads).
    `golden_pictures` compares four scenes with `tests/golden/*.ppm`. After a
    wanted change: `UPDATE_GOLDEN=1 cargo test golden`, and look at them.
 3. **Run it for real** in tmux when you touch input, terminal output or the loop:

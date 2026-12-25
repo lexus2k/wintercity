@@ -227,7 +227,7 @@ impl Game {
             if self.ai[i].wrecked {
                 if self.rng.chance(dt * 8.0) {
                     let p = self.ai[i].pos();
-                    self.smoke(p.at(1.3), true);
+                    self.smoke(self.world.above(p, 1.3), true);
                 }
                 continue;
             }

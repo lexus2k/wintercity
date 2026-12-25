@@ -4,6 +4,7 @@
 
 use crate::math::*;
 use crate::scene::*;
+use crate::terrain::Stand;
 use crate::world::*;
 use bytemuck::{Pod, Zeroable};
 use std::f32::consts::{PI, TAU};
@@ -23,7 +24,7 @@ pub struct Vertex {
     pub col: [u8; 4],
     /// Material in the low byte, building index + 1 above it.
     pub info: u32,
-    /// Walls: building height. Decals: strength.
+    /// Walls: height of the ground floor. Decals: strength.
     pub aux: f32,
 }
 
@@ -67,6 +68,14 @@ impl Place {
             r: f.right().at(0.0),
         }
     }
+    fn stand(s: &Stand) -> Place {
+        Place {
+            o: s.pos,
+            f: s.f,
+            u: s.u,
+            r: s.r,
+        }
+    }
     /// Lying on the back with the head towards `yaw`.
     fn lying(pos: V2, yaw: f32) -> Place {
         let f = V2::from_yaw(yaw);
@@ -91,6 +100,8 @@ pub struct Builder {
     pub id: u16,
     pub aux: f32,
     pub at: Place,
+    /// Last byte of the colour, instead of the tint slot (walls: height).
+    top: Option<u8>,
 }
 
 /// Two directions perpendicular to `d` and to each other.
@@ -108,6 +119,7 @@ impl Builder {
             id: 0,
             aux: 0.0,
             at: Place::new(v2(0.0, 0.0), 0.0),
+            top: None,
         }
     }
 
@@ -116,11 +128,15 @@ impl Builder {
     fn world_tri(&mut self, p: [V3; 3], n: [V3; 3], c: V3) {
         let flip = (p[1] - p[0]).cross(p[2] - p[0]).dot(n[0] + n[1] + n[2]) < 0.0;
         let order = if flip { [0, 2, 1] } else { [0, 1, 2] };
+        let mut col = colour(c);
+        if let Some(top) = self.top {
+            col[3] = top;
+        }
         for k in order {
             self.v.push(Vertex {
                 pos: [p[k].x, p[k].y, p[k].z],
                 nrm: snorm(n[k]),
-                col: colour(c),
+                col,
                 info: self.mat as u32 | (self.id as u32) << 8,
                 aux: self.aux,
             });
@@ -444,8 +460,8 @@ fn car(b: &mut Builder, look: &CarLook) {
 
 /// The driver's own car from inside: bonnet, dashboard, steering wheel and
 /// windscreen pillars. `steer` is -1..1.
-pub fn cockpit(b: &mut Builder, pos: V2, yaw: f32, look: &CarLook, steer: f32) {
-    b.at = Place::new(pos, yaw);
+pub fn cockpit(b: &mut Builder, stand: &Stand, look: &CarLook, steer: f32) {
+    b.at = Place::stand(stand);
     b.id = 0;
     b.mat = M_PAINT;
     b.loft(
@@ -621,16 +637,18 @@ const STEPS: f32 = 24.0;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub struct Instance {
-    /// x, z, cosine and sine of the heading.
-    place: [f32; 4],
+    pos: [f32; 3],
+    /// Forward and up directions.
+    f: [f32; 3],
+    u: [f32; 3],
     a: [u8; 4],
     b: [u8; 4],
 }
 
 /// Which mesh shows an entity, and how that instance is placed and coloured.
-pub fn instance(e: &Entity, player: bool) -> (Mesh, Instance) {
-    let (mesh, pos, yaw, a, b) = match e {
-        Entity::Car { pos, yaw, look, .. } => (
+pub fn instance(world: &World, e: &Entity, player: bool) -> (Mesh, Instance) {
+    let (mesh, a, b) = match e {
+        Entity::Car { look, .. } => (
             Mesh::Car {
                 snow: look.roof_snow,
                 lights: look.lights_on,
@@ -639,29 +657,26 @@ pub fn instance(e: &Entity, player: bool) -> (Mesh, Instance) {
                 police: look.police,
                 flash: look.flash,
             },
-            pos,
-            yaw,
             look.color,
             V3::ZERO,
         ),
-        Entity::Person {
-            pos, yaw, look, pose, ..
-        } => (
+        Entity::Person { look, pose, .. } => (
             Mesh::Person {
                 step: (pose.moving && !pose.down)
                     .then(|| ((pose.phase / TAU).rem_euclid(1.0) * STEPS) as u8 % STEPS as u8),
                 down: pose.down,
                 held: pose.held as u8,
             },
-            pos,
-            yaw,
             look.coat,
             look.hat,
         ),
-        Entity::Signal { pos, yaw, phase } => (Mesh::Lamp(*phase as u8), pos, yaw, V3::ZERO, V3::ZERO),
+        Entity::Signal { phase, .. } => (Mesh::Lamp(*phase as u8), V3::ZERO, V3::ZERO),
     };
+    let s = entity_stand(world, e);
     let mut i = Instance {
-        place: [pos.x, pos.z, yaw.cos(), yaw.sin()],
+        pos: [s.pos.x, s.pos.y, s.pos.z],
+        f: [s.f.x, s.f.y, s.f.z],
+        u: [s.u.x, s.u.y, s.u.z],
         a: colour(a),
         b: colour(b),
     };
@@ -720,19 +735,19 @@ pub fn mesh(m: Mesh) -> Vec<Vertex> {
 
 /// Soft dark patch under an entity: ambient occlusion where it touches the
 /// ground. The normal carries the position inside the patch.
-pub fn contact(b: &mut Builder, e: &Entity) {
+pub fn contact(b: &mut Builder, world: &World, e: &Entity) {
     let (pos, yaw, hl, hw, strength) = match e {
         Entity::Car { pos, yaw, .. } => (*pos, *yaw, CAR_HALF_LEN + 0.55, CAR_HALF_WID + 0.55, 0.75),
         Entity::Person { pos, yaw, pose, .. } if pose.down => (*pos, *yaw, 1.1, 0.5, 0.5),
         Entity::Person { pos, yaw, .. } => (*pos, *yaw, 0.42, 0.42, 0.55),
         Entity::Signal { .. } => return,
     };
-    let place = Place::new(pos, yaw);
+    let place = Place::stand(&world.stand(pos, yaw, hl, hw));
     let corners = [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)];
     // Counter-clockwise seen from above.
     for k in [0, 1, 2, 0, 2, 3] {
         let (x, z) = corners[k];
-        let p = place.at(v3(x * hl, 0.02, z * hw));
+        let p = place.at(v3(x * hl, 0.05, z * hw));
         b.v.push(Vertex {
             pos: [p.x, p.y, p.z],
             nrm: [(x * 127.0) as i8, (z * 127.0) as i8, 0, 0],
@@ -864,6 +879,7 @@ fn oak(b: &mut Builder, h: u32, season: Season) {
 fn prop(b: &mut Builder, world: &World, pi: usize) {
     let p = &world.props[pi];
     b.at = Place::new(v2(p.x, p.z), p.rot);
+    b.at.o.y = world.height(p.x, p.z) - 0.05;
     b.id = 0;
     b.mat = M_PLAIN;
     let h = hash_u32(p.rot.to_bits() ^ p.x.to_bits());
@@ -1118,11 +1134,13 @@ fn building(b: &mut Builder, world: &World, bi: usize) {
     let c = building_anchor(bl);
     let season = world.season_at(c.x, c.z);
     let mut tris = Vec::new();
-    building_mesh(&mut tris, bi, bl, season);
-    b.aux = bl.height;
+    building_mesh(&mut tris, world, bi, bl, season);
+    b.aux = world.base(bi);
+    b.top = Some(bl.height.round() as u8);
     b.add_tris(&tris);
-    b.aux = 0.0;
+    (b.aux, b.top) = (0.0, None);
     b.at = Place::new(v2(0.0, 0.0), 0.0);
+    b.at.o.y = world.base(bi);
     let (ax, az) = (bl.x0 as f32 * TILE, bl.z0 as f32 * TILE);
     let (bx, bz) = (bl.x1 as f32 * TILE, bl.z1 as f32 * TILE);
     let h = bl.height;
@@ -1190,6 +1208,16 @@ fn building(b: &mut Builder, world: &World, bi: usize) {
     }
 }
 
+/// What is left of a building that is cut away in the isometric view.
+pub fn stub(b: &mut Builder, world: &World, id: u16) {
+    let mut tris = Vec::new();
+    crate::game::building_stub(&mut tris, world, id);
+    b.aux = world.base(id as usize - 1);
+    b.top = Some(200);
+    b.add_tris(&tris);
+    (b.aux, b.top) = (0.0, None);
+}
+
 /// Detailed meshes of the given chunks, in the same order.
 pub fn chunks(world: &World, grid: &ChunkGrid, wanted: &[usize]) -> Vec<Vec<Vertex>> {
     let mut slot = vec![usize::MAX; grid.len()];
@@ -1199,8 +1227,12 @@ pub fn chunks(world: &World, grid: &ChunkGrid, wanted: &[usize]) -> Vec<Vec<Vert
     let mut out: Vec<Builder> = wanted.iter().map(|_| Builder::new()).collect();
     for (k, &ci) in wanted.iter().enumerate() {
         let mut ground = Vec::new();
-        ground_quad(&mut ground, grid, ci);
-        out[k].add_tris(&ground);
+        ground_mesh(&mut ground, world, grid, ci);
+        out[k].mat = M_GROUND;
+        for t in &ground {
+            // Smooth normals: hills are round, not made of triangles.
+            out[k].world_tri(t.v, t.v.map(|p| world.ground_normal(p.x, p.z)), t.c);
+        }
     }
     let mut place = |p: V2, f: &mut dyn FnMut(&mut Builder)| {
         let k = slot[grid.index(p)];

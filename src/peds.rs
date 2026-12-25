@@ -305,8 +305,8 @@ impl Game {
                     }
                     p.cooldown -= dt;
                     if p.cooldown <= 0.0 && dist < weapon.range() {
-                        let from = (p.pos + V2::from_yaw(p.yaw) * 0.5).at(1.4);
-                        let aim = tp.at(1.1);
+                        let from = world.above(p.pos + V2::from_yaw(p.yaw) * 0.5, 1.4);
+                        let aim = world.above(tp, 1.1);
                         if line_clear(world, from, aim) {
                             p.cooldown = weapon.cooldown() * 3.5 + self.rng.rangef(0.0, 1.2);
                             let spread = if weapon == Weapon::Pistol { 0.06 } else { 0.04 };

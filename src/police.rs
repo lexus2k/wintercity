@@ -81,7 +81,7 @@ impl Game {
             .filter(|c| c.police && !c.wrecked)
             .map(AiCar::pos)
             .chain(self.peds.iter().filter(|p| p.officer && p.down <= 0.0).map(|p| p.pos))
-            .any(|p| near(p) && line_clear(&self.world, p.at(1.5), me.at(1.5)));
+            .any(|p| near(p) && line_clear(&self.world, self.world.above(p, 1.5), self.world.above(me, 1.5)));
         self.police.unseen = if seen { 0.0 } else { self.police.unseen + dt };
         if self.police.unseen > PATIENCE {
             self.police.wanted -= dt * 0.12;

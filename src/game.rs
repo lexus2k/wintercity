@@ -511,10 +511,13 @@ impl Game {
         let w = self.weapon();
         self.me.cooldown = w.cooldown();
         self.me.aim_t = 1.5;
-        let from = (self.me.pos + V2::from_yaw(self.me.yaw) * 0.6).at(1.4);
+        let from = self.world.above(self.me.pos + V2::from_yaw(self.me.yaw) * 0.6, 1.4);
         let aim = self.auto_aim(w).unwrap_or_else(|| {
             let fwd = V2::from_yaw(self.me.yaw);
-            (self.me.pos + fwd * w.range() * 0.6).at(if w == Weapon::Pistol { 1.4 } else { 1.0 })
+            self.world.above(
+                self.me.pos + fwd * w.range() * 0.6,
+                if w == Weapon::Pistol { 1.4 } else { 1.0 },
+            )
         });
         self.me.yaw = (aim - from).xz().yaw();
         self.fire(Owner::Player, w, from, aim, 0.01);
@@ -536,23 +539,23 @@ impl Game {
                 return;
             }
             let score = ang + dist * 0.004;
-            if best.is_none_or(|b| score < b.0) && line_clear(&self.world, me.at(1.4), p) {
+            if best.is_none_or(|b| score < b.0) && line_clear(&self.world, self.world.above(me, 1.4), p) {
                 *best = Some((score, p));
             }
         };
         for p in &self.peds {
             if p.down <= 0.0 {
-                consider(p.pos.at(1.2), &mut best);
+                consider(self.world.above(p.pos, 1.2), &mut best);
             }
         }
         for c in &self.ai {
-            consider(c.pos().at(0.8), &mut best);
+            consider(self.world.above(c.pos(), 0.8), &mut best);
         }
         for (pi, p) in self.world.props.iter().enumerate() {
             if !self.world.prop_broken[pi] && p.kind.max_hp().is_some() {
                 let pp = v2(p.x, p.z);
                 if (pp - me).len() < w.range() {
-                    consider(pp.at(p.kind.height() * 0.5), &mut best);
+                    consider(self.world.above(pp, p.kind.height() * 0.5), &mut best);
                 }
             }
         }
@@ -589,7 +592,7 @@ impl Game {
         if self.car.hp <= 0.0 {
             if self.rng.chance(dt * 8.0) {
                 let p = self.car.pos;
-                self.smoke(p.at(1.3), true);
+                self.smoke(self.world.above(p, 1.3), true);
             }
             self.car_respawn -= dt;
             if self.car_respawn <= 0.0 {
@@ -597,7 +600,7 @@ impl Game {
             }
         } else if self.car.hp < PLAYER_CAR_HP * 0.35 && self.rng.chance(dt * 4.0) {
             let p = self.car.pos + V2::from_yaw(self.car.yaw) * 1.8;
-            self.smoke(p.at(1.0), false);
+            self.smoke(self.world.above(p, 1.0), false);
         }
 
         self.update_police(dt);
@@ -778,6 +781,11 @@ impl Game {
         if c.space {
             car.speed = approach(car.speed, 0.0, 15.0 * dt);
         }
+        // Hills slow the car down or speed it up. Standing, the brakes hold.
+        if car.speed.abs() > 0.6 {
+            let grade = self.world.grade(car.pos, V2::from_yaw(car.yaw));
+            car.speed -= 9.8 * grade / (1.0 + grade * grade).sqrt() * dt;
+        }
         // Snow is slippery, wet spring roads a little, dry roads not at all.
         let (drag, grip) = match self.world.season_at(car.pos.x, car.pos.z) {
             Season::Winter => (0.4, 5.0),
@@ -860,7 +868,7 @@ impl Game {
                     self.car.vel = vel * -0.2;
                     if impact > 6.0 {
                         self.hit_player_car((impact - 6.0) * 0.5);
-                        let p = (old_pos + V2::from_yaw(old_yaw) * 2.2).at(0.8);
+                        let p = self.world.above(old_pos + V2::from_yaw(old_yaw) * 2.2, 0.8);
                         self.burst(p, v3(0.95, 0.96, 1.0), 14, 4.0, false);
                         if impact > 9.0 {
                             self.say("Crash!");
@@ -1064,8 +1072,11 @@ impl Game {
             f.y -= fall * dt;
             f.x += (wind + ((self.t + k as f32) * 0.9).sin() * sway) * dt;
             f.z += ((self.t * 0.7 + k as f32 * 1.3).cos() * sway * 0.5) * dt;
-            if f.y < 0.0 {
+            let ground = self.world.height(f.x, f.z);
+            if f.y < ground {
                 f.y += 30.0;
+            } else if f.y > ground + 34.0 {
+                f.y -= 30.0;
             }
             let wrap = |v: f32, c: f32| c + (v - c + half).rem_euclid(2.0 * half) - half;
             f.x = wrap(f.x, center.x);
@@ -1090,7 +1101,7 @@ impl Game {
             View::Iso => self.zoom * aspect * 1.5 + 12.0,
             View::First => first_reach,
         };
-        let visible = |p: V2, r: f32| (p - focus).len() < reach && sphere_visible(&cam, p.at(1.0), r);
+        let visible = |p: V2, r: f32| (p - focus).len() < reach && sphere_visible(&cam, self.world.above(p, 1.0), r);
         let lights_on = env.lamps_on();
 
         let alarm = self.police.wanted > 0.0;
@@ -1238,10 +1249,10 @@ impl Game {
         let s = self.scene(r.w as f32 / r.h.max(1) as f32, 130.0);
         let mut dynamic = Vec::with_capacity(4096);
         for e in &s.entities {
-            entity_mesh(&mut dynamic, e);
+            entity_mesh(&mut dynamic, &self.world, e);
         }
         if let Some((p, radius)) = s.ring {
-            ring(&mut dynamic, p, radius, v3(1.0, 0.82, 0.2));
+            ring(&mut dynamic, &self.world, p, radius, v3(1.0, 0.82, 0.2));
         }
         let xray: Vec<Tri> = if self.view == View::Iso {
             dynamic.iter().filter(|t| t.id == PLAYER_ID).copied().collect()
@@ -1249,7 +1260,7 @@ impl Game {
             Vec::new()
         };
         for &id in &s.hidden {
-            building_stub(&mut dynamic, id, &self.world.buildings[id as usize - 1]);
+            building_stub(&mut dynamic, &self.world, id);
         }
         r.render(&Frame {
             cam: s.cam,
@@ -1289,10 +1300,10 @@ impl Game {
         let side = cam.right;
         let p = self.player_pos();
         for (s, h) in [(0.0, 0.3), (0.0, 1.5), (-2.5, 0.5), (2.5, 0.5), (-5.0, 0.5), (5.0, 0.5)] {
-            let start = p.at(h) + side * s;
+            let start = self.world.above(p, h) + side * s;
             for k in 0..140 {
                 let q = start + back * (k as f32);
-                if q.y > 70.0 {
+                if q.y > self.world.skyline {
                     break;
                 }
                 if let Some(b) = self.world.building_at_point(q.x, q.y, q.z) {
@@ -1309,20 +1320,22 @@ impl Game {
                 let az = self.iso_azimuth();
                 let pitch = 35.264f32.to_radians();
                 let dir = v3(pitch.cos() * az.cos(), -pitch.sin(), pitch.cos() * az.sin());
-                Camera::ortho(self.focus.at(1.0), dir, self.zoom, aspect)
+                Camera::ortho(self.world.above(self.focus, 1.0), dir, self.zoom, aspect)
             }
             View::First => {
-                let (eye, yaw, pitch): (V3, f32, f32) = if self.in_car {
-                    let f = V2::from_yaw(self.car.yaw);
-                    let p = self.car.pos - f * 0.25 - f.right() * 0.35;
-                    (p.at(1.3), self.car.yaw, -0.04)
-                } else if self.me.ko > 0.0 {
-                    (self.me.pos.at(0.4), self.me.yaw, 0.5)
+                let (eye, fwd) = if self.in_car {
+                    // The driver tilts with the car.
+                    let s = self.world.stand(self.car.pos, self.car.yaw, 1.4, 0.8);
+                    (s.at(v3(-0.25, 1.3, -0.35)), s.dir(v3(1.0, -0.04, 0.0)))
                 } else {
-                    (self.me.pos.at(1.65), self.me.yaw, -0.03)
+                    let (h, pitch) = if self.me.ko > 0.0 { (0.4, 0.5f32) } else { (1.65, -0.03) };
+                    let f = V2::from_yaw(self.me.yaw);
+                    // Look along the slope, so a hillside doesn't fill the view.
+                    let slope = self.world.grade(self.me.pos + f * 3.0, f) * 0.6;
+                    let fwd = (f * pitch.cos()).at(pitch.sin() + slope);
+                    (self.world.above(self.me.pos, h), fwd)
                 };
-                let fwd = V2::from_yaw(yaw) * pitch.cos();
-                Camera::perspective(eye, v3(fwd.x, pitch.sin(), fwd.z), 65f32.to_radians(), aspect)
+                Camera::perspective(eye, fwd, 65f32.to_radians(), aspect)
             }
         }
     }
@@ -1355,7 +1368,7 @@ impl Game {
             for c in self.ai.iter().filter(|c| c.police && !c.wrecked) {
                 if (c.pos() - focus).len() < reach {
                     lights.push(Light {
-                        pos: c.pos().at(2.0),
+                        pos: self.world.above(c.pos(), 2.0),
                         col: if red { v3(1.6, 0.15, 0.1) } else { v3(0.2, 0.4, 1.8) },
                         radius: 13.0,
                     });
@@ -1371,10 +1384,10 @@ impl Game {
             return Vec::new();
         }
         let spot = |pos: V2, yaw: f32| {
-            let f = V2::from_yaw(yaw);
+            let s = self.world.stand(pos, yaw, 1.4, 0.8);
             Spot {
-                pos: (pos + f * 2.3).at(0.75),
-                dir: v3(f.x, -0.1, f.z).norm(),
+                pos: s.at(v3(2.3, 0.75, 0.0)),
+                dir: s.dir(v3(1.0, -0.1, 0.0)).norm(),
                 col: v3(1.0, 0.95, 0.85) * 2.2,
                 range: 34.0,
                 cos_in: 0.95,
@@ -1671,12 +1684,14 @@ fn compass(d: V2, view: View, iso_az: f32, yaw: f32) -> char {
 }
 
 /// A building cut down to its ground floor, showing the dark cut surface.
-pub fn building_stub(out: &mut Vec<Tri>, id: u16, b: &Building) {
+pub fn building_stub(out: &mut Vec<Tri>, world: &World, id: u16) {
+    let b = &world.buildings[id as usize - 1];
+    let (base, foot) = world.terrain.footing[id as usize - 1];
     let (ax, az) = (b.x0 as f32 * TILE, b.z0 as f32 * TILE);
     let (bx, bz) = (b.x1 as f32 * TILE, b.z1 as f32 * TILE);
     let c = v2((ax + bx) * 0.5, (az + bz) * 0.5);
     let mut m = Mesh { out, mat: M_WALL, id };
-    m.obox(c, 0.0, (bx - ax) * 0.5, (bz - az) * 0.5, 0.0, 2.6, b.color);
+    m.obox(c, 0.0, (bx - ax) * 0.5, (bz - az) * 0.5, foot, base + 2.6, b.color);
     // Recolour the top as the cut section.
     let n = m.out.len();
     for t in &mut m.out[n - 10..n - 8] {
@@ -1808,6 +1823,35 @@ mod tests {
         }
         assert!(g.car.speed > 4.0, "speed {}", g.car.speed);
         assert!((g.car.pos - start).len() > 2.0);
+    }
+
+    #[test]
+    fn hills_slow_the_car_down_and_speed_it_up() {
+        let mut g = game();
+        g.peds.clear();
+        g.ai.clear();
+        g.parked.clear();
+        // The steepest piece of road heading east.
+        let w = &g.world;
+        let tiles = (0..w.h).flat_map(|j| (4..w.w - 4).map(move |i| (i, j)));
+        let up = v2(1.0, 0.0);
+        let centre = |(i, j): (i32, i32)| v2(i as f32 + 0.5, j as f32 + 0.5) * TILE;
+        let at = tiles
+            .filter(|&(i, j)| w.tile(i, j) == Tile::RoadH)
+            .max_by(|&a, &b| w.grade(centre(a), up).total_cmp(&w.grade(centre(b), up)))
+            .map(centre)
+            .unwrap();
+        assert!(g.world.grade(at, up) > 0.08);
+        let mut roll = |yaw: f32| {
+            (g.car.pos, g.car.yaw, g.car.speed) = (at, yaw, 5.0);
+            g.car.vel = V2::from_yaw(yaw) * 5.0;
+            for _ in 0..10 {
+                g.drive(1.0 / 30.0, Controls::default());
+            }
+            g.car.speed
+        };
+        let (climbing, descending) = (roll(0.0), roll(PI));
+        assert!(climbing < 4.8 && descending > 5.0, "{climbing} up, {descending} down");
     }
 
     #[test]

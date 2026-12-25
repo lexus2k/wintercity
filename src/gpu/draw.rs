@@ -4,7 +4,7 @@
 
 use super::models::{self, Builder, Vertex};
 use super::ui::{self, Ui};
-use crate::game::{building_stub, Game, Scene};
+use crate::game::{Game, Scene};
 use crate::math::*;
 use crate::render::{box_visible, Camera};
 use crate::save::{Look, Quality};
@@ -459,8 +459,8 @@ fn layouts(device: &wgpu::Device) -> Layouts {
 
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Unorm8x4, 3 => Uint32, 4 => Float32];
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![5 => Float32x4, 6 => Unorm8x4, 7 => Unorm8x4];
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![5 => Float32x3, 6 => Float32x3, 7 => Float32x3, 8 => Unorm8x4, 9 => Unorm8x4];
 const POINT_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4];
 const UI_ATTRS: [wgpu::VertexAttribute; 4] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
@@ -552,7 +552,7 @@ fn pipelines(device: &wgpu::Device, module: &wgpu::ShaderModule, l: &Layouts, ms
     let mesh = || buffer_layout(size_of::<Vertex>(), Step::Vertex, &VERTEX_ATTRS);
     let position = || buffer_layout(size_of::<Vertex>(), Step::Vertex, &VERTEX_ATTRS[..1]);
     let inst = || buffer_layout(size_of::<models::Instance>(), Step::Instance, &INSTANCE_ATTRS);
-    let place = || buffer_layout(size_of::<models::Instance>(), Step::Instance, &INSTANCE_ATTRS[..1]);
+    let place = || buffer_layout(size_of::<models::Instance>(), Step::Instance, &INSTANCE_ATTRS[..3]);
     let points = buffer_layout(size_of::<PointInstance>(), Step::Instance, &POINT_ATTRS);
     let base = |vs, fs, buffers, blend, cull, depth| {
         pipeline(
@@ -1060,10 +1060,13 @@ impl Gpu {
         let sun = s.env.sun_dir;
         let dir = if by_sun { sun } else { moon_dir(sun) };
         let (centre, half) = if s.cam.ortho {
-            (game.focus.at(0.0), game.zoom * s.cam.aspect.max(1.0) * 1.25 + 6.0)
+            (
+                game.world.above(game.focus, 0.0),
+                game.zoom * s.cam.aspect.max(1.0) * 1.25 + 6.0,
+            )
         } else {
             let ahead = v2(s.cam.fwd.x, s.cam.fwd.z).norm();
-            ((s.cam.eye.xz() + ahead * 45.0).at(0.0), 72.0)
+            ((s.cam.eye.xz() + ahead * 45.0).at(s.cam.eye.y), 72.0)
         };
         let c = Camera::ortho(centre, -dir, half, 1.0);
         // Move in whole texels, so shadow edges don't crawl.
@@ -1132,7 +1135,7 @@ impl Gpu {
             (cam.eye.xz() + v2(cam.fwd.x, cam.fwd.z) * 14.0, 22.0)
         };
         g.weather = [game.drift.x, game.drift.z, half, s.cockpit.is_some() as u32 as f32];
-        g.centre = v4(centre.at(0.0), 0.0);
+        g.centre = v4(game.world.above(centre, 0.0), 0.0);
         g
     }
 
@@ -1143,7 +1146,7 @@ impl Gpu {
         // Models of everything that moves, in one buffer.
         let mut b = Builder::new();
         for e in &s.entities {
-            models::contact(&mut b, e);
+            models::contact(&mut b, &game.world, e);
         }
         let contacts = 0..b.v.len() as u32;
         // Cars and people: group equal meshes, the player's own comes last.
@@ -1156,7 +1159,7 @@ impl Gpu {
         let mut groups: BTreeMap<(bool, models::Mesh), Vec<models::Instance>> = BTreeMap::new();
         for e in &s.entities {
             let me = is_player(e);
-            let (mesh, inst) = models::instance(e, me);
+            let (mesh, inst) = models::instance(&game.world, e, me);
             groups.entry((me, mesh)).or_default().push(inst);
         }
         let mut instances = Vec::new();
@@ -1185,16 +1188,15 @@ impl Gpu {
         // Not part of the shadow pass: markers and cut buildings.
         let mut tris = Vec::new();
         if let Some((p, radius)) = s.ring {
-            ring(&mut tris, p, radius, v3(0.6, 0.48, 0.1));
+            ring(&mut tris, &game.world, p, radius, v3(0.6, 0.48, 0.1));
         }
-        for &id in &s.hidden {
-            building_stub(&mut tris, id, &game.world.buildings[id as usize - 1]);
-        }
-        b.aux = 1000.0;
         b.add_tris(&tris);
-        b.aux = 0.0;
+        for &id in &s.hidden {
+            models::stub(&mut b, &game.world, id);
+        }
         if let Some(look) = &s.cockpit {
-            models::cockpit(&mut b, game.car.pos, game.car.yaw, look, game.car.steer);
+            let stand = game.world.stand(game.car.pos, game.car.yaw, 1.4, 0.8);
+            models::cockpit(&mut b, &stand, look, game.car.steer);
         }
         let extras = contacts.end..b.v.len() as u32;
         self.vertices.fill(&self.device, &self.queue, cast_slice(&b.v));

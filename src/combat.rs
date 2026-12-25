@@ -122,13 +122,13 @@ pub fn launch_velocity(from: V3, to: V3, w: Weapon, spread: f32, rng: &mut Rng) 
     (V2::from_yaw(yaw) * s).at(vy)
 }
 
-/// Is the straight line between two points free of buildings?
+/// Is the straight line between two points free of buildings and hills?
 pub fn line_clear(world: &World, a: V3, b: V3) -> bool {
     let d = b - a;
     let steps = (d.len() / 1.5).ceil() as i32;
     (1..steps).all(|k| {
         let p = a + d * (k as f32 / steps as f32);
-        world.building_at_point(p.x, p.y, p.z).is_none()
+        world.building_at_point(p.x, p.y, p.z).is_none() && p.y > world.height(p.x, p.z) - 0.1
     })
 }
 
@@ -139,8 +139,9 @@ pub fn car_circles(pos: V2, yaw: f32) -> [V2; 3] {
 }
 pub const CAR_RADIUS: f32 = 0.95;
 
-fn hits_car(p: V3, pos: V2, yaw: f32) -> bool {
-    p.y < 1.55
+/// `h` is the height of the point above the ground.
+fn hits_car(p: V3, h: f32, pos: V2, yaw: f32) -> bool {
+    h < 1.55
         && car_circles(pos, yaw)
             .iter()
             .any(|c| (*c - p.xz()).len() < CAR_RADIUS + 0.05)
@@ -232,8 +233,9 @@ impl Game {
         for p in self.parts.iter_mut() {
             p.vel.y -= p.grav * dt;
             p.pos += p.vel * dt;
-            if p.pos.y < 0.02 {
-                p.pos.y = 0.02;
+            let ground = self.world.height(p.pos.x, p.pos.z) + 0.02;
+            if p.pos.y < ground {
+                p.pos.y = ground;
                 p.vel = p.vel * 0.3;
             }
             p.life -= dt;
@@ -315,8 +317,9 @@ impl Game {
             Weapon::Snowball => g.burst(at, v3(0.95, 0.96, 1.0), 10, 3.0, false),
             Weapon::Pistol => g.burst(at, v3(1.0, 0.8, 0.4), 4, 4.0, true),
         };
-        if p.y <= 0.0 {
-            splat(self, v3(p.x, 0.05, p.z));
+        let h = p.y - self.world.height(p.x, p.z);
+        if h <= 0.0 {
+            splat(self, self.world.above(p.xz(), 0.05));
             return true;
         }
         if let Some(bi) = self.world.building_at_point(p.x, p.y, p.z) {
@@ -347,7 +350,7 @@ impl Game {
         }
         if let Some(pi) = self.world.prop_hit(p.x, p.z, 0.08) {
             let prop = self.world.props[pi].kind;
-            if p.y < prop.height() {
+            if h < prop.height() {
                 splat(self, p);
                 if self.world.damage_prop(pi, s.weapon.damage()) {
                     self.on_prop_broken(pi);
@@ -357,7 +360,7 @@ impl Game {
         }
         for j in 0..self.ai.len() {
             let (pos, yaw) = (self.ai[j].pos(), self.ai[j].yaw);
-            if hits_car(p, pos, yaw) {
+            if hits_car(p, h, pos, yaw) {
                 splat(self, p);
                 if s.owner == Owner::Player && s.weapon == Weapon::Pistol {
                     self.crime(0.3);
@@ -367,13 +370,13 @@ impl Game {
             }
         }
         for w in &self.wrecks {
-            if hits_car(p, w.pos, w.yaw) {
+            if hits_car(p, h, w.pos, w.yaw) {
                 splat(self, p);
                 return true;
             }
         }
         for k in 0..self.parked.len() {
-            if hits_car(p, self.parked[k].pos, self.parked[k].yaw) {
+            if hits_car(p, h, self.parked[k].pos, self.parked[k].yaw) {
                 splat(self, p);
                 if s.owner == Owner::Player && s.weapon == Weapon::Pistol {
                     self.crime(0.2);
@@ -382,7 +385,7 @@ impl Game {
                 return true;
             }
         }
-        if hits_car(p, self.car.pos, self.car.yaw) {
+        if hits_car(p, h, self.car.pos, self.car.yaw) {
             splat(self, p);
             self.hit_player_car(s.weapon.car_damage());
             if self.in_car && s.weapon == Weapon::Pistol && self.rng.chance(0.25) {
@@ -395,7 +398,7 @@ impl Game {
             if ped.down > 0.0 || s.owner == Owner::Ped(j) {
                 continue;
             }
-            if p.y < 1.9 && (ped.pos - p.xz()).len() < 0.42 {
+            if h < 1.9 && (ped.pos - p.xz()).len() < 0.42 {
                 splat(self, p);
                 self.hit_ped(j, s.weapon, s.owner, s.vel.xz());
                 return true;
@@ -404,7 +407,7 @@ impl Game {
         if s.owner != Owner::Player
             && !self.in_car
             && self.me.ko <= 0.0
-            && p.y < 1.9
+            && h < 1.9
             && (self.me.pos - p.xz()).len() < 0.45
         {
             splat(self, p);
@@ -467,7 +470,7 @@ impl Game {
         ped.down = 10.0;
         ped.yaw = dir.yaw();
         ped.mode = PedMode::Walk;
-        let at = ped.pos.at(1.0);
+        let at = self.world.above(ped.pos, 1.0);
         self.burst(at, v3(0.95, 0.96, 1.0), 12, 3.0, false);
     }
 
@@ -529,11 +532,11 @@ impl Game {
     }
 
     fn explode(&mut self, at: V2) {
-        self.burst(at.at(1.0), v3(1.0, 0.55, 0.15), 50, 9.0, true);
-        self.burst(at.at(1.0), v3(0.2, 0.2, 0.2), 30, 5.0, false);
+        self.burst(self.world.above(at, 1.0), v3(1.0, 0.55, 0.15), 50, 9.0, true);
+        self.burst(self.world.above(at, 1.0), v3(0.2, 0.2, 0.2), 30, 5.0, false);
         self.flashes.push(Flash {
             light: Light {
-                pos: at.at(2.0),
+                pos: self.world.above(at, 2.0),
                 col: v3(1.0, 0.6, 0.25) * 3.0,
                 radius: 20.0,
             },
@@ -566,7 +569,7 @@ impl Game {
             _ => (v3(0.45, 0.3, 0.2), 0.6),
         };
         let kind = p.kind;
-        self.burst(pos.at(h), col, 25, 5.0, kind == PropKind::Lamp);
+        self.burst(self.world.above(pos, h), col, 25, 5.0, kind == PropKind::Lamp);
         let ci = self.grid.index(pos);
         self.chunks[ci] = build_chunk(&self.world, &self.grid, ci);
         self.lights = static_lights(&self.world);
@@ -625,8 +628,9 @@ mod tests {
     fn line_of_sight_blocked_by_buildings() {
         let w = World::generate(4, DEFAULT_SIZE);
         let b = &w.buildings[0];
-        let a = v3(b.x0 as f32 * TILE - 2.0, 1.5, (b.z0 + b.z1) as f32 * 0.5 * TILE);
-        let c = v3(b.x1 as f32 * TILE + 2.0, 1.5, a.z);
+        let z = (b.z0 + b.z1) as f32 * 0.5 * TILE;
+        let a = w.above(v2(b.x0 as f32 * TILE - 2.0, z), 1.5);
+        let c = w.above(v2(b.x1 as f32 * TILE + 2.0, z), 1.5);
         assert!(!line_clear(&w, a, c));
         assert!(line_clear(&w, a, a + v3(0.0, 0.0, 0.5)));
     }

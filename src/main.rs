@@ -16,6 +16,7 @@ mod render;
 mod save;
 mod scene;
 mod term;
+mod terrain;
 mod tracks;
 mod traffic;
 mod world;

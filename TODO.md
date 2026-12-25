@@ -26,6 +26,8 @@ note) when they land, and add known issues as you find them.
       graphics cards are the slowest case (use quality low).
 - [ ] The Windows program is a console program, so starting it from the
       Explorer also opens a console window.
+- [ ] Hills: NPC cars drive at the same speed uphill and downhill, and people
+      walk up every slope.
 - [ ] Police cars follow the road grid only; they cannot reach a player deep
       in a forest or field, officers walk the last 17 m.
 
@@ -53,6 +55,7 @@ note) when they land, and add known issues as you find them.
 
 ## Done
 
+- [x] Hills everywhere: driving physics on slopes, foundations, level water.
 - [x] 3D accelerated window (`src/gpu`, wgpu) for Linux and Windows next to the
       terminal, switchable in the menu, with three quality levels and an
       ASCII look with small characters. Hardware only.

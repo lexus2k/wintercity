@@ -54,7 +54,13 @@ pub fn draw(g: &Game, n: usize, scale: f32) -> Vec<Dot> {
     let mut out: Vec<Dot> = (0..n * n)
         .map(|k| {
             let d = v2((k % n) as f32 + 0.5 - half, (k / n) as f32 + 0.5 - half) * scale;
-            tile_dot(&g.world, c + d)
+            let p = c + d;
+            let mut dot = tile_dot(&g.world, p);
+            // Hills: slopes facing north-west are lit, the others shaded.
+            let slope = g.world.height(p.x + 5.0, p.z + 5.0) - g.world.height(p.x - 5.0, p.z - 5.0);
+            let k = 1.0 + clamp(slope * 0.16, -0.35, 0.35);
+            dot.col = dot.col.map(|x| (x as f32 * k).min(255.0) as u8);
+            dot
         })
         .collect();
     // Markers are at least one dot and about 7 m across.

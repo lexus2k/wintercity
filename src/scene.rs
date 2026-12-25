@@ -2,6 +2,7 @@
 //! low-poly models for cars, people and street furniture.
 
 use crate::math::*;
+use crate::terrain::Stand;
 use crate::world::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -30,7 +31,7 @@ pub const PLAYER_ID: u16 = u16::MAX;
 pub const MARKER_ID: u16 = u16::MAX - 1;
 
 /// A soft-cornered shadow under an object: a flat octagon just above the ground.
-pub fn shadow(out: &mut Vec<Tri>, pos: V2, yaw: f32, hl: f32, hw: f32) {
+pub fn shadow(out: &mut Vec<Tri>, world: &World, pos: V2, yaw: f32, hl: f32, hw: f32) {
     let f = V2::from_yaw(yaw);
     let r = f.right();
     let k = 0.35;
@@ -44,7 +45,7 @@ pub fn shadow(out: &mut Vec<Tri>, pos: V2, yaw: f32, hl: f32, hw: f32) {
         (hl - k, -hw),
         (hl, -hw + k),
     ];
-    let c = pos.at(0.03);
+    let c = world.above(pos, 0.06);
     let mut m = Mesh {
         out,
         mat: M_SHADOW,
@@ -53,20 +54,21 @@ pub fn shadow(out: &mut Vec<Tri>, pos: V2, yaw: f32, hl: f32, hw: f32) {
     for i in 0..8 {
         let (a0, b0) = pts[i];
         let (a1, b1) = pts[(i + 1) % 8];
-        let p0 = (pos + f * a0 + r * b0).at(0.03);
-        let p1 = (pos + f * a1 + r * b1).at(0.03);
+        let p0 = world.above(pos + f * a0 + r * b0, 0.06);
+        let p1 = world.above(pos + f * a1 + r * b1, 0.06);
         m.tri(c, p0, p1, V3::UP, V3::ZERO);
     }
 }
 
 /// A glowing ring on the ground, to find the player in the isometric view.
-pub fn ring(out: &mut Vec<Tri>, pos: V2, radius: f32, col: V3) {
+pub fn ring(out: &mut Vec<Tri>, world: &World, pos: V2, radius: f32, col: V3) {
     let mut m = Mesh {
         out,
         mat: M_EMIT,
         id: MARKER_ID,
     };
-    let n = 12;
+    let n = 24;
+    let on = |p: V2| world.above(p, 0.09);
     for i in 0..n {
         let a = i as f32 / n as f32 * std::f32::consts::TAU;
         let b = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
@@ -75,7 +77,7 @@ pub fn ring(out: &mut Vec<Tri>, pos: V2, radius: f32, col: V3) {
             pos + V2::from_yaw(a) * (radius - 0.22),
             pos + V2::from_yaw(b) * (radius - 0.22),
         );
-        m.quad(i0.at(0.05), i1.at(0.05), o1.at(0.05), o0.at(0.05), V3::UP, col);
+        m.quad(on(i0), on(i1), on(o1), on(o0), V3::UP, col);
     }
 }
 
@@ -233,25 +235,27 @@ pub fn building_anchor(b: &Building) -> V2 {
     v2((b.x0 + b.x1) as f32 * 0.5 * TILE, (b.z0 + b.z1) as f32 * 0.5 * TILE)
 }
 
-pub fn ground_quad(out: &mut Vec<Tri>, grid: &ChunkGrid, ci: usize) {
-    let i = ci as i32 % grid.nx;
-    let j = ci as i32 / grid.nx;
-    let ax = grid.x0 + i as f32 * CHUNK_M;
-    let az = grid.z0 + j as f32 * CHUNK_M;
-    let (bx, bz) = (ax + CHUNK_M, az + CHUNK_M);
-    Mesh {
+/// The ground of a chunk: two triangles per tile, split like `World::height`.
+pub fn ground_mesh(out: &mut Vec<Tri>, world: &World, grid: &ChunkGrid, ci: usize) {
+    const N: i32 = (CHUNK_M / TILE) as i32;
+    let first = |c0: f32, k: i32| ((c0 + k as f32 * CHUNK_M) / TILE).round() as i32;
+    let i0 = first(grid.x0, ci as i32 % grid.nx);
+    let j0 = first(grid.z0, ci as i32 / grid.nx);
+    let mut m = Mesh {
         out,
         mat: M_GROUND,
         id: 0,
+    };
+    let at = |i: i32, j: i32| v3(i as f32 * TILE, world.corner_height(i, j), j as f32 * TILE);
+    for j in j0..j0 + N {
+        for i in i0..i0 + N {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            for t in [[a, b, c], [a, c, d]] {
+                let n = (t[2] - t[0]).cross(t[1] - t[0]).norm();
+                m.tri(t[0], t[1], t[2], n, SNOW);
+            }
+        }
     }
-    .quad(
-        v3(ax, 0.0, az),
-        v3(bx, 0.0, az),
-        v3(bx, 0.0, bz),
-        v3(ax, 0.0, bz),
-        V3::UP,
-        SNOW,
-    );
 }
 
 fn finish_chunk(tris: Vec<Tri>) -> Chunk {
@@ -277,11 +281,11 @@ pub fn build_static(world: &World) -> (ChunkGrid, Vec<Chunk>) {
     let grid = ChunkGrid::new(world);
     let mut buckets: Vec<Vec<Tri>> = vec![Vec::new(); grid.len()];
     for (ci, b) in buckets.iter_mut().enumerate() {
-        ground_quad(b, &grid, ci);
+        ground_mesh(b, world, &grid, ci);
     }
     for (bi, b) in world.buildings.iter().enumerate() {
         let season = world.season_at(building_anchor(b).x, building_anchor(b).z);
-        building_mesh(&mut buckets[grid.index(building_anchor(b))], bi, b, season);
+        building_mesh(&mut buckets[grid.index(building_anchor(b))], world, bi, b, season);
     }
     for (pi, p) in world.props.iter().enumerate() {
         prop_mesh(&mut buckets[grid.index(v2(p.x, p.z))], world, pi);
@@ -298,11 +302,12 @@ pub fn build_static(world: &World) -> (ChunkGrid, Vec<Chunk>) {
 /// Rebuild one chunk, e.g. after a prop in it was destroyed.
 pub fn build_chunk(world: &World, grid: &ChunkGrid, ci: usize) -> Chunk {
     let mut tris = Vec::new();
-    ground_quad(&mut tris, grid, ci);
+    ground_mesh(&mut tris, world, grid, ci);
     for (bi, b) in world.buildings.iter().enumerate() {
         if grid.index(building_anchor(b)) == ci {
             building_mesh(
                 &mut tris,
+                world,
                 bi,
                 b,
                 world.season_at(building_anchor(b).x, building_anchor(b).z),
@@ -331,6 +336,7 @@ pub fn railings(out: &mut Vec<Tri>, world: &World, i: i32, j: i32) {
         return;
     }
     let grey = v3(0.55, 0.56, 0.58);
+    let start = out.len();
     let mut m = Mesh {
         out,
         mat: M_PLAIN,
@@ -357,6 +363,9 @@ pub fn railings(out: &mut Vec<Tri>, world: &World, i: i32, j: i32) {
             m.lbox(c, yaw, k * 1.6, 0.0, 0.07, 0.07, 0.0, 0.8, grey * 0.8);
         }
     }
+    for v in out[start..].iter_mut().flat_map(|t| t.v.iter_mut()) {
+        v.y += world.height(v.x, v.z);
+    }
 }
 
 /// Lights of the static scene that are still working.
@@ -367,12 +376,13 @@ pub fn static_lights(world: &World) -> Vec<StaticLight> {
             continue;
         }
         let pos = v2(p.x, p.z);
+        let ground = world.height(p.x, p.z);
         match p.kind {
             PropKind::Lamp => {
                 let head = pos + V2::from_yaw(p.rot) * 1.1;
                 lights.push(StaticLight {
                     light: Light {
-                        pos: head.at(5.0),
+                        pos: head.at(5.0 + ground),
                         col: v3(1.0, 0.78, 0.48) * 1.25,
                         radius: 13.0,
                     },
@@ -391,7 +401,7 @@ pub fn static_lights(world: &World) -> Vec<StaticLight> {
                     let off = V2::from_yaw(k as f32 * 2.1) * 4.5;
                     lights.push(StaticLight {
                         light: Light {
-                            pos: (pos + off).at(h),
+                            pos: (pos + off).at(h + ground),
                             col: col * 0.9,
                             radius: 16.0,
                         },
@@ -406,6 +416,13 @@ pub fn static_lights(world: &World) -> Vec<StaticLight> {
 }
 
 fn prop_mesh(out: &mut Vec<Tri>, world: &World, pi: usize) {
+    let start = out.len();
+    prop_shape(out, world, pi);
+    let p = &world.props[pi];
+    lift(&mut out[start..], world.height(p.x, p.z) - 0.05);
+}
+
+fn prop_shape(out: &mut Vec<Tri>, world: &World, pi: usize) {
     let p = &world.props[pi];
     let pos = v2(p.x, p.z);
     let broken = world.prop_broken[pi];
@@ -495,15 +512,24 @@ fn prop_mesh(out: &mut Vec<Tri>, world: &World, pi: usize) {
     }
 }
 
-pub fn building_mesh(out: &mut Vec<Tri>, bi: usize, b: &Building, season: Season) {
+/// A building on its foundation, in world space.
+pub fn building_mesh(out: &mut Vec<Tri>, world: &World, bi: usize, b: &Building, season: Season) {
+    let start = out.len();
+    let (base, foot) = world.terrain.footing[bi];
+    building_shape(out, bi, b, season, foot - base);
+    lift(&mut out[start..], base);
+}
+
+/// The same around height 0; the walls start at `foot` (below 0).
+fn building_shape(out: &mut Vec<Tri>, bi: usize, b: &Building, season: Season, foot: f32) {
     let (ax, az) = (b.x0 as f32 * TILE, b.z0 as f32 * TILE);
     let (bx, bz) = (b.x1 as f32 * TILE, b.z1 as f32 * TILE);
     let id = (bi + 1) as u16;
     let h = b.height;
     let c = b.color;
     let mut m = Mesh { out, mat: M_WALL, id };
-    let (a, bb, cc, d) = (v3(ax, 0.0, az), v3(bx, 0.0, az), v3(bx, 0.0, bz), v3(ax, 0.0, bz));
-    let up = v3(0.0, h, 0.0);
+    let (a, bb, cc, d) = (v3(ax, foot, az), v3(bx, foot, az), v3(bx, foot, bz), v3(ax, foot, bz));
+    let up = v3(0.0, h - foot, 0.0);
     m.quad(a, bb, bb + up, a + up, v3(0.0, 0.0, -1.0), c);
     m.quad(bb, cc, cc + up, bb + up, v3(1.0, 0.0, 0.0), c);
     m.quad(cc, d, d + up, cc + up, v3(0.0, 0.0, 1.0), c);
@@ -863,8 +889,35 @@ pub fn signal_lamp(phase: Phase) -> (f32, V3) {
     }
 }
 
+/// How an entity stands on the ground: cars tilt with it, people don't.
+pub fn entity_stand(world: &World, e: &Entity) -> Stand {
+    match e {
+        Entity::Car { pos, yaw, .. } => world.stand(*pos, *yaw, 1.4, 0.8),
+        Entity::Person { pos, yaw, pose, .. } if pose.down => world.stand(*pos, *yaw, 0.8, 0.3),
+        Entity::Person { pos, yaw, .. } | Entity::Signal { pos, yaw, .. } => world.upright(*pos, *yaw),
+    }
+}
+
+/// Move triangles built on flat ground around `pos` to where `s` stands.
+pub fn put(tris: &mut [Tri], pos: V2, yaw: f32, s: &Stand) {
+    let f = V2::from_yaw(yaw).at(0.0);
+    let r = V2::from_yaw(yaw).right().at(0.0);
+    let local = |d: V3| s.dir(v3(d.dot(f), d.y, d.dot(r)));
+    for t in tris {
+        t.v = t.v.map(|v| s.pos + local(v - pos.at(0.0)));
+        t.n = local(t.n);
+    }
+}
+
+/// Lift triangles built on flat ground.
+pub fn lift(tris: &mut [Tri], y: f32) {
+    for v in tris.iter_mut().flat_map(|t| t.v.iter_mut()) {
+        v.y += y;
+    }
+}
+
 /// Terminal model of an entity, with its contact shadow.
-pub fn entity_mesh(out: &mut Vec<Tri>, e: &Entity) {
+pub fn entity_mesh(out: &mut Vec<Tri>, world: &World, e: &Entity) {
     let start = out.len();
     let player = match e {
         Entity::Car { pos, yaw, look, player } => {
@@ -898,9 +951,11 @@ pub fn entity_mesh(out: &mut Vec<Tri>, e: &Entity) {
             t.id = PLAYER_ID;
         }
     }
+    let (Entity::Car { pos, yaw, .. } | Entity::Person { pos, yaw, .. } | Entity::Signal { pos, yaw, .. }) = e;
+    put(&mut out[start..], *pos, *yaw, &entity_stand(world, e));
     match e {
-        Entity::Car { pos, yaw, .. } => shadow(out, *pos, *yaw, CAR_HALF_LEN + 0.3, CAR_HALF_WID + 0.35),
-        Entity::Person { pos, yaw, pose, .. } if !pose.down => shadow(out, *pos, *yaw, 0.45, 0.45),
+        Entity::Car { pos, yaw, .. } => shadow(out, world, *pos, *yaw, CAR_HALF_LEN + 0.3, CAR_HALF_WID + 0.35),
+        Entity::Person { pos, yaw, pose, .. } if !pose.down => shadow(out, world, *pos, *yaw, 0.45, 0.45),
         Entity::Person { .. } | Entity::Signal { .. } => {}
     }
 }

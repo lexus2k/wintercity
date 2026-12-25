@@ -2,6 +2,7 @@
 //! queries used for collisions, traffic lanes and pedestrian paths.
 
 use crate::math::*;
+use crate::terrain::Terrain;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -297,8 +298,9 @@ pub struct World {
     pub signal_posts: Vec<(usize, usize)>,
     /// Signal index + 1 of the tiles of an intersection, else 0.
     signal_at: Vec<u16>,
-    /// Height of the tallest building.
+    /// Highest roof or hilltop.
     pub skyline: f32,
+    pub terrain: Terrain,
     /// Season of every tile, including `SEASON_PAD` tiles around the map.
     seasons: Vec<Season>,
     prop_grid: Vec<Vec<u32>>,
@@ -331,6 +333,7 @@ impl World {
             signal_posts: Vec::new(),
             signal_at: Vec::new(),
             skyline: 0.0,
+            terrain: Terrain::default(),
             seasons: Vec::new(),
             prop_grid: Vec::new(),
             ped_block: Vec::new(),
@@ -560,7 +563,7 @@ impl World {
     /// Building containing the point (x, y, z), if any.
     pub fn building_at_point(&self, x: f32, y: f32, z: f32) -> Option<usize> {
         let b = self.building_at((x / TILE).floor() as i32, (z / TILE).floor() as i32)?;
-        (y < self.buildings[b].height).then_some(b)
+        (y < self.base(b) + self.buildings[b].height).then_some(b)
     }
 
     /// Apply damage to a prop. Returns true when this destroyed it.
@@ -599,7 +602,9 @@ impl World {
                 }
             }
         }
-        self.skyline = self.buildings.iter().map(|b| b.height).fold(0.0, f32::max);
+        self.raise_hills();
+        let roofs = (0..self.buildings.len()).map(|k| self.base(k) + self.buildings[k].height);
+        self.skyline = roofs.fold(0.0, f32::max);
         self.place_signals();
         self.prop_broken = vec![false; self.props.len()];
         self.prop_hp = self
@@ -710,7 +715,7 @@ impl World {
         };
         let (mut tx, mut tz) = (first(p.x, i, dir.x), first(p.z, j, dir.z));
         let (dx, dz) = (TILE / dir.x.abs().max(1e-6), TILE / dir.z.abs().max(1e-6));
-        let far = ((self.skyline - p.y) / climb).min(200.0);
+        let far = ((self.skyline - p.y) / climb).min(140.0);
         loop {
             let t = tx.min(tz);
             if t > far {
@@ -723,11 +728,12 @@ impl World {
                 j += sj;
                 tz += dz;
             }
-            if let Some(b) = self.building_at(i, j) {
-                // The ray is lowest where it enters the tile.
-                if p.y + t * climb < self.buildings[b].height {
-                    return true;
-                }
+            if !self.in_bounds(i, j) {
+                return false;
+            }
+            // The ray is lowest where it enters the tile.
+            if p.y + t * climb < self.terrain.tops[self.idx(i, j)] {
+                return true;
             }
         }
     }
